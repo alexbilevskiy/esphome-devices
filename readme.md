@@ -8,6 +8,7 @@
 - `esp-ups` for [ninebot battery](https://github.com/alexbilevskiy/esphome-custom/tree/master/ninebattery)
 - `esp32-flipper-board` for flipper zero devboard
 - `esp-kettle` for fully automatic kettle
+- `flipdot-display`, featuring display built from 6 chinese 8x8 flipdot modules [readme](./flipdot-display.md)
 
 Many devices are not single-purpose, for example:
 - pet feeder has additional comfy pwm led for cats :3
