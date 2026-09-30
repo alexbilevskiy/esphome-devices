@@ -1,0 +1,69 @@
+esphome:
+  name: led-strip
+  friendly_name: led-strip
+
+esp32:
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/alexbilevskiy/ESPHOME-FW1906
+      ref: main
+    components: [ fw1906 ]
+    # refresh: 0s
+
+
+logger:
+  baud_rate: 115200
+
+api:
+ota:
+  platform: esphome
+
+safe_mode:
+  disabled: true
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  post_connect_roaming: false
+  power_save_mode: none
+  output_power: 8.5dbm
+
+button:
+  - platform: restart
+    name: "Reboot"
+
+
+sensor:
+  - platform: uptime
+    name: Uptime
+  - platform: wifi_signal
+    name: "WiFi Signal Sensor"
+    update_interval: 60s
+  - platform: internal_temperature
+    name: "Internal Temperature"
+
+light:
+  - platform: fw1906
+    channel_order: WXGRBC
+    pin: GPIO1
+    num_leds: 8
+    name: "RGB CCT Led"
+    default_transition_length: 0s
+    cct_transition_speed: 0s
+
+  - platform: esp32_rmt_led_strip
+    channel_colors: GRB
+    chipset: ws2812
+    pin: GPIO21
+    num_leds: 1
+    name: "RGB Led"
+    default_transition_length: 0s
+    rmt_symbols: 48
+    use_dma: false
+    use_psram: false
