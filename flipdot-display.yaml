@@ -23,6 +23,8 @@ ota:
 safe_mode:
   disabled: true
 
+debug:
+
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
@@ -127,14 +129,21 @@ display:
     switching_effect: none
     update_interval: 25ms
     lambda: |-
-      // Animated modes advance on their own 200 ms gate (last_step) — that is
-      // the STC8G's real cadence floor (duty detection ~12 ms + the 100 ms
-      // coil pulse); faster steps would be filtered by its duty debounce and
-      // never flip a dot. The ant animation gates itself slower instead,
-      // through the runtime-adjustable "Anim Step" number (1-60 s).
+      // Bench modes (boot wipe, exercise pixel, walking pixel) advance on
+      // their own 200 ms gate (last_step) — that is the STC8G's real cadence
+      // floor (duty detection ~12 ms + the 100 ms coil pulse); faster steps
+      // would be filtered by its duty debounce and never flip a dot. The
+      // slow modes on the second block row (ant, pong, brick breaker) share
+      // one gate driven by the runtime-adjustable "Anim Step" number
+      // (1-60 s, floored at 1 s so a 0 from the UI cannot machine-gun them).
       static uint32_t last_step = 0;
       const uint32_t now_ms = millis();
       const bool step_due = now_ms - last_step >= 200;
+      static uint32_t last_anim = 0;
+      uint32_t anim_ms = (uint32_t) (id(num_anim_step).state * 1000.0f);
+      if (anim_ms < 1000)
+        anim_ms = 1000;
+      const bool anim_due = now_ms - last_anim >= anim_ms;
       // boot wipe: two held phases — all white (matches the TM1824 power-on
       // field, releases the coils), then all black — so both dot ends get
       // visited and every dot ends up in a known magnetic position. Each
@@ -196,30 +205,39 @@ display:
       it.strftime(1, -1, id(font_small), "%H", now);
       it.print(10, -1, id(font_small), ":");
       it.strftime(14, -1, id(font_small), "%M", now);
-      // second block row: the ant animation and the date share it and are
-      // mutually exclusive (the switches cross-turn each other off; if both
-      // ever end up on, the animation wins)
-      if (id(sw_anim).state) {
+      // second block row: the mode select drives it. The option is read
+      // straight from the select (current_option()), so the value restored
+      // after a reboot needs no extra globals to stay in sync — the same
+      // trick the old switches used. "Off" falls through and renders
+      // nothing (the auto-cleared black background).
+      if (id(bottom_mode).current_option() == "Date") {
+        // date on the second block row, pulled up to the clock: y=6 puts the
+        // ink at y=8 (b10 bitmaps carry two empty top rows), flush with the
+        // row top instead of 1 px below it. Day at x=0, month at x=10 — no
+        // left or right margins: "29" ink columns 0..8, "Sep" ink 10..23, the
+        // p ends exactly at the field's last column and fits whole; the only
+        // gaps are the uniform 1 px cell sidebearings
+        it.strftime(0, 6, id(font_small), "%d", now);
+        it.strftime(10, 6, id(font_small), "%b", now);
+        return;
+      }
+      if (id(bottom_mode).current_option() == "Ant") {
         // two Langton ants launched as a 180°-rotated pair — the pattern
         // stays centrally symmetric forever (the flip/turn/move rules are
         // rotation-equivariant). An ant inverts the cell it stands on
         // (white -> turn right, black -> turn left) and steps forward,
         // wrapping toroidally. One step inverts exactly 2 dots, so dirty
         // tracking keeps the wire silent between steps. The state lives in
-        // function-local statics: turning the switch off freezes it, turning
-        // it back on resumes (an overdue step fires once immediately).
+        // function-local statics: switching the select away freezes it,
+        // switching back resumes (an overdue step fires once immediately).
         static const int8_t DX[4] = {0, 1, 0, -1};
         static const int8_t DY[4] = {-1, 0, 1, 0};
         static uint8_t grid[8][24] = {};
         static int8_t ax[2] = {11, 12};
         static int8_t ay[2] = {4, 3};
         static uint8_t ad[2] = {1, 3};  // dirs E and W — the mirrored pair
-        static uint32_t last_anim = 0;
-        uint32_t step_ms = (uint32_t) (id(num_anim_step).state * 1000.0f);
-        if (step_ms < 1000)
-          step_ms = 1000;  // a 0 from the UI must not machine-gun the ants
-        if (millis() - last_anim >= step_ms) {
-          last_anim = millis();
+        if (anim_due) {
+          last_anim = now_ms;
           for (uint8_t i = 0; i < 2; i++) {
             const uint8_t on = grid[ay[i]][ax[i]];
             grid[ay[i]][ax[i]] ^= 1;
@@ -234,16 +252,214 @@ display:
               it.draw_pixel_at(x, y + 8);
         return;
       }
-      if (id(sw_date).state) {
-        // date on the second block row, pulled up to the clock: y=6 puts the
-        // ink at y=8 (b10 bitmaps carry two empty top rows), flush with the
-        // row top instead of 1 px below it. Day at x=0, month at x=10 — no
-        // left or right margins: "29" ink columns 0..8, "Sep" ink 10..23, the
-        // p ends exactly at the field's last column and fits whole; the only
-        // gaps are the uniform 1 px cell sidebearings
-        it.strftime(0, 6, id(font_small), "%d", now);
-        it.strftime(10, 6, id(font_small), "%b", now);
+      if (id(bottom_mode).current_option() == "Pong") {
+        // self-playing pong: two 3 px paddles on the side edges, a 1 px ball,
+        // one step per "Anim Step". A paddle tracks the ball while it
+        // approaches and drifts back to the center otherwise; after every
+        // serve both paddles get a short random reaction stall, so the rally
+        // occasionally ends in a miss and the ball respawns from the middle
+        // (no score: an 8 px row has no room for digits).
+        static int8_t bx = 11, by = 4;
+        static int8_t bvx = 1, bvy = 1;
+        static int8_t p1 = 2, p2 = 2;  // paddle top rows (the paddles are 3 tall)
+        static int8_t w1 = 0, w2 = 0;  // paddle reaction stalls, in steps
+        if (anim_due) {
+          last_anim = now_ms;
+          if (w1 > 0) {
+            w1--;
+          } else {
+            int8_t t = (bvx < 0) ? by : 2;
+            if (t > 5)
+              t = 5;
+            if (p1 < t)
+              p1++;
+            else if (p1 > t)
+              p1--;
+          }
+          if (w2 > 0) {
+            w2--;
+          } else {
+            int8_t t = (bvx > 0) ? by : 2;
+            if (t > 5)
+              t = 5;
+            if (p2 < t)
+              p2++;
+            else if (p2 > t)
+              p2--;
+          }
+          int8_t nx = bx + bvx;
+          int8_t ny = by + bvy;
+          if (ny < 0) {
+            ny = 1;
+            bvy = -bvy;
+          }
+          if (ny > 7) {
+            ny = 6;
+            bvy = -bvy;
+          }
+          if (nx <= 0) {
+            if (ny >= p1 && ny <= p1 + 2) {
+              bvx = 1;
+              bvy = (ny - p1) - 1;  // the hit point sets the return angle
+              if (bvy == 0)
+                bvy = (random_uint32() & 1) ? 1 : -1;  // never a flat return
+              nx = 1;
+            } else {
+              // miss: serve from the middle in a random direction
+              nx = 11;
+              ny = 2 + (random_uint32() % 4);
+              bvx = (random_uint32() & 1) ? 1 : -1;
+              bvy = (random_uint32() & 1) ? 1 : -1;
+              w1 = 1 + (random_uint32() % 3);
+              w2 = 1 + (random_uint32() % 3);
+            }
+          } else if (nx >= 23) {
+            if (ny >= p2 && ny <= p2 + 2) {
+              bvx = -1;
+              bvy = (ny - p2) - 1;
+              if (bvy == 0)
+                bvy = (random_uint32() & 1) ? 1 : -1;  // never a flat return
+              nx = 22;
+            } else {
+              nx = 12;
+              ny = 2 + (random_uint32() % 4);
+              bvx = (random_uint32() & 1) ? 1 : -1;
+              bvy = (random_uint32() & 1) ? 1 : -1;
+              w1 = 1 + (random_uint32() % 3);
+              w2 = 1 + (random_uint32() % 3);
+            }
+          }
+          bx = nx;
+          by = ny;
+        }
+        for (uint8_t i = 0; i < 3; i++) {
+          it.draw_pixel_at(0, p1 + i + 8);
+          it.draw_pixel_at(23, p2 + i + 8);
+        }
+        it.draw_pixel_at(bx, by + 8);
+        return;
       }
+      if (id(bottom_mode).current_option() == "Bricks") {
+        // horizontal brick breaker: the paddle is a 3 px vertical bar on the
+        // left edge, the wall is a 4x8 brick field on the right (bit c of
+        // wall[row] = column 20+c), the ball flies in the middle. The state
+        // is kept in canonical coordinates (paddle left, wall right); after
+        // every finished wall the picture is re-rendered rotated by 180°, so
+        // the paddle and wall columns wear out evenly across both halves of
+        // the row. Two guards keep the sparse endgame moving: a paddle
+        // return is never purely horizontal (a flat shuttle across the
+        // clamped paddle's middle row is the classic lock), and a stall
+        // watchdog kicks bvy after 15 brickless steps to break any repeating
+        // orbit.
+        static int8_t bx = 12, by = 4;
+        static int8_t bvx = 1, bvy = 1;
+        static int8_t pad = 2;  // paddle top row (the paddle is 3 tall)
+        static int8_t w = 0;    // paddle reaction stall, in steps
+        static uint8_t wall[8] = {15, 15, 15, 15, 15, 15, 15, 15};
+        static bool flip = false;
+        static uint8_t stall = 0;  // brickless steps since the last chip/serve
+        if (anim_due) {
+          last_anim = now_ms;
+          if (w > 0) {
+            w--;
+          } else {
+            int8_t t = (bvx < 0) ? by : 2;
+            if (t > 5)
+              t = 5;
+            if (pad < t)
+              pad++;
+            else if (pad > t)
+              pad--;
+          }
+          int8_t nx = bx + bvx;
+          int8_t ny = by + bvy;
+          if (ny < 0) {
+            ny = 1;
+            bvy = -bvy;
+          }
+          if (ny > 7) {
+            ny = 6;
+            bvy = -bvy;
+          }
+          if (nx > 23) {
+            nx = 22;  // the field edge behind the wall
+            bvx = -1;
+          }
+          if (nx <= 0) {
+            if (ny >= pad && ny <= pad + 2) {
+              bvx = 1;
+              bvy = (ny - pad) - 1;
+              if (bvy == 0)
+                bvy = (random_uint32() & 1) ? 1 : -1;  // never a flat return
+              nx = 1;
+              stall = 0;
+            } else {
+              // miss: serve toward the wall again
+              nx = 12;
+              ny = 2 + (random_uint32() % 4);
+              bvx = 1;
+              bvy = (random_uint32() & 1) ? 1 : -1;
+              w = 1 + (random_uint32() % 3);
+              stall = 0;
+            }
+          } else if (nx >= 20 && ((wall[ny] >> (nx - 20)) & 1)) {
+            wall[ny] &= ~(1 << (nx - 20));  // chip the brick, fly back
+            bvx = -bvx;
+            nx = bx;
+            stall = 0;
+          } else if (++stall >= 15) {
+            // orbit breaker: a random vertical kick out of a repeating path
+            stall = 0;
+            bvy = (random_uint32() & 1) ? 1 : -1;
+          }
+          bx = nx;
+          by = ny;
+          uint8_t left = 0;
+          for (uint8_t r = 0; r < 8; r++)
+            left |= wall[r];
+          if (left == 0) {
+            // the wall is down: rotate the field 180° and build it again —
+            // the paddle and wall columns alternate halves between games,
+            // so they wear out evenly
+            flip = !flip;
+            for (uint8_t r = 0; r < 8; r++)
+              wall[r] = 15;
+          }
+        }
+        const auto dot = [&](int x, int y) {
+          it.draw_pixel_at(flip ? 23 - x : x, 8 + (flip ? 7 - y : y));
+        };
+        for (uint8_t i = 0; i < 3; i++)
+          dot(0, pad + i);
+        for (uint8_t r = 0; r < 8; r++)
+          for (uint8_t c = 0; c < 4; c++)
+            if ((wall[r] >> c) & 1)
+              dot(20 + c, r);
+        dot(bx, by);
+        return;
+      }
+      // "Off": nothing on the second row — the auto-cleared black background
+
+select:
+  # Drives the second block row (the bottom half of the clock). Declared
+  # after the display on purpose: the select restore publishes during setup
+  # and its on_value re-renders the display, so the display must already be
+  # set up at that point.
+  - platform: template
+    name: "Bottom half mode"
+    id: bottom_mode
+    options:
+      - "Off"
+      - "Date"
+      - "Ant"
+      - "Pong"
+      - "Bricks"
+    initial_option: "Pong"
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - component.update: flipdot
 
 switch:
   - platform: template
@@ -255,34 +471,6 @@ switch:
       - component.update: flipdot
     turn_off_action:
       - lambda: 'id(clock_on) = false;'
-      - component.update: flipdot
-
-  # Date and Ant animation share the second block row and are mutually
-  # exclusive: turning one on turns the other off (the switch entity too,
-  # so the HA UI stays in sync). The lambda reads the switch states
-  # directly — template switch restore does not fire the actions, so there
-  # are no extra globals to desync from the restored states after a reboot.
-  # If both ever end up on, the animation wins.
-  - platform: template
-    name: "Date"
-    id: sw_date
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
-    turn_on_action:
-      - lambda: 'if (id(sw_anim).state) id(sw_anim).turn_off();'
-      - component.update: flipdot
-    turn_off_action:
-      - component.update: flipdot
-
-  - platform: template
-    name: "Ant animation"
-    id: sw_anim
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
-    turn_on_action:
-      - lambda: 'if (id(sw_date).state) id(sw_date).turn_off();'
-      - component.update: flipdot
-    turn_off_action:
       - component.update: flipdot
 
   - platform: template
@@ -330,6 +518,11 @@ number:
     step: 1
     mode: box
     unit_of_measurement: "s"
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
 
 sensor:
   - platform: uptime
