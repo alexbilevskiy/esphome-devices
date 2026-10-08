@@ -81,6 +81,7 @@ display:
       //it.print(0, 16, id(f10x20), "11234");
       
       bool offline = id(presence).state == false;
+      bool empty = id(water_presence).state == false;
       
       if(id(display_override).state) {
           if(id(display_power).state == false) {
@@ -104,7 +105,11 @@ display:
       } else {
           it.printf(0, -3, id(f10x20), "Offline");    
       }
-      it.printf(0, 16, id(f10x20), "%.2fL", id(volume).state);
+      if (!empty) {
+          it.printf(0, 16, id(f10x20), "%.2fL", id(volume).state);
+      } else {
+          it.printf(0, 16, id(f10x20), "Empty");    
+      }
 
       it.printf(128, 22, id(fh08), TextAlign::TOP_RIGHT, "Filter: %.2fL", id(water_usage).state);
 
@@ -209,18 +214,44 @@ button:
         - script.execute: autorun
 
 binary_sensor:
-#  - platform: gpio
-#    id: water_presence
-#    name: "water presence"
-#    pin:
-#      number: GPIO21
-#      inverted: true
-#      mode:
-#        input: true
-#    on_press:
-#      - script.execute: boil_check_unsafe
-#    on_release:
-#      - script.execute: boil_check_unsafe
+  - platform: gpio
+    id: water_presence
+    name: "water presence"
+    pin:
+      number: GPIO21
+      inverted: true
+      mode:
+        input: true
+    on_release:
+      - if:
+          condition:
+            - lambda: 'return id(boil).state == true;'
+          then:
+            - logger.log:
+                format: "turn off boil by water presence"
+                level: WARN
+            - lambda: 'id(shutdown_reason).publish_state("water: dry");'
+            - script.execute: boil_off
+
+  - platform: gpio
+    id: water_full
+    name: "water full"
+    pin:
+      number: GPIO37
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      - if:
+          condition:
+            - lambda: 'return id(water_pump).state == true;'
+          then:
+            - logger.log:
+                format: "turn off pump by water full"
+                level: WARN
+            - lambda: 'id(shutdown_reason).publish_state("water: full");'
+            - script.execute: water_pump_off
 
   - platform: packet_transport
     provider: esp32-ld2410-v2
@@ -233,7 +264,7 @@ binary_sensor:
     id: presence
     icon: "mdi:kettle-alert"
     lambda: |-
-      if (isnan(id(temp).state) || id(temp).state <= 10) {
+      if (isnan(id(temp).state) || id(temp).state <= 15) {
           return false;
       }
       return true;
@@ -640,6 +671,7 @@ script:
             - lambda: 'return id(temp).state < 99;'
             - lambda: 'return id(presence).state == true;'
             - lambda: 'return id(volume).state >= 0.35 || id(water_pump).state == true;'
+            - lambda: 'return id(water_presence).state == true;'
           then:
             - script.execute: boil_on
 
@@ -650,6 +682,7 @@ script:
             - lambda: 'return id(water_pump).state == false;'
             - lambda: 'return id(presence).state == true;'
             - lambda: 'return id(volume).state < 1.33; //0.92' # new kettle is bigger
+            - lambda: 'return id(water_full).state == false;'
           then:
             - script.execute: light_turn_on_pump
             - switch.turn_on: water_pump
