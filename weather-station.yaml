@@ -8,6 +8,7 @@ esphome:
       then:
         - lambda: |-
             id(ws).set_display(id(matrix));
+            id(ws).set_screensaver_collisions(id(screensaver_collisions).state);
             lv_obj_invalidate(lv_scr_act());
         - script.execute: update_brightness
 
@@ -637,6 +638,27 @@ interval:
               }
             }
           }
+      # Screensaver: push current widget bounding boxes as exclusion rects
+      # (always, regardless of mode). Hidden widgets are skipped, so in extra
+      # dim mode almost the whole panel becomes free; collapsed labels
+      # (emptied custom text) block nothing.
+      - lambda: |-
+          id(ws).clear_exclusion_rects();
+          lv_obj_t *ws_widgets[] = {
+            id(clock_label), id(date_label), id(temp_inside_label),
+            id(temp_outside_group), id(co2_label), id(humidity_label),
+            id(wind_label), id(forecast_group_1), id(forecast_group_2),
+            id(custom_text_line1), id(custom_text_line2), id(fps_label),
+          };
+          for (auto *o : ws_widgets) {
+            if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN))
+              continue;
+            lv_obj_update_layout(o);
+            lv_area_t a;
+            lv_obj_get_coords(o, &a);
+            id(ws).add_exclusion_rect(a.x1, a.y1, a.x2, a.y2);
+          }
+          id(ws).commit_exclusion_rects();
   - interval: 5s
     then:
       - lvgl.widget.refresh: weather_icon
@@ -826,6 +848,18 @@ switch:
         - lambda: |-
             id(show_fps) = false;
             lv_obj_add_flag(id(fps_label), LV_OBJ_FLAG_HIDDEN);
+  - platform: template
+    name: "Screensaver Collisions"
+    id: screensaver_collisions
+    icon: mdi:collisions
+    restore_mode: RESTORE_DEFAULT_OFF
+    optimistic: true
+    turn_on_action:
+      then:
+        - lambda: id(ws).set_screensaver_collisions(true);
+    turn_off_action:
+      then:
+        - lambda: id(ws).set_screensaver_collisions(false);
 
 select:
   - platform: template
@@ -854,6 +888,18 @@ select:
     on_value:
       then:
         - lambda: id(ws).set_simulate_precip(x);
+  - platform: template
+    name: "Screensaver Mode"
+    id: screensaver_mode
+    options:
+      - "none"
+      - "bouncing balls"
+    initial_option: "none"
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_screensaver_mode(x);
 
 number:
   - platform: template
@@ -879,6 +925,58 @@ number:
     on_value:
       then:
         - lambda: id(ws).set_simulate_wind_speed(x);
+
+  - platform: template
+    name: "Screensaver Ball Count"
+    id: screensaver_ball_count
+    min_value: 1.0
+    max_value: 20.0
+    step: 1.0
+    initial_value: 10.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_screensaver_ball_count((int) x);
+
+  - platform: template
+    name: "Screensaver Speed"
+    id: screensaver_speed
+    min_value: 2.0
+    max_value: 60.0
+    step: 1.0
+    initial_value: 30.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_screensaver_speed(x);
+
+  - platform: template
+    name: "Screensaver Ball Size Min"
+    id: screensaver_ball_size_min
+    min_value: 1.0
+    max_value: 5.0
+    step: 1.0
+    initial_value: 1.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_screensaver_size_min((int) x);
+
+  - platform: template
+    name: "Screensaver Ball Size Max"
+    id: screensaver_ball_size_max
+    min_value: 1.0
+    max_value: 5.0
+    step: 1.0
+    initial_value: 1.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_screensaver_size_max((int) x);
 
   - platform: template
     name: "Curve Lux 1"
@@ -1092,11 +1190,14 @@ sensor:
   #     then:
   #       - script.execute: update_brightness
 
-  - platform: wifi_signal
-    name: "WiFi Signal Sensor"
-    #update_interval: 15s
   - platform: uptime
     name: Uptime
+  - platform: wifi_signal
+    name: "WiFi Signal Sensor"
+    update_interval: 60s
+  - platform: internal_temperature
+    name: "Internal Temperature"
+
   - platform: homeassistant
     id: temp_inside
     entity_id: sensor.aqara_weather_02_temperature

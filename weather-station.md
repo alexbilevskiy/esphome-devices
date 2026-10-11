@@ -55,7 +55,7 @@ The HUB75 display is configured with `update_interval: never` and `auto_clear_en
 
 ```
 /opt/src/esphome/
-├── weather-station.yaml           # main ESPHome config (1191 lines)
+├── weather-station.yaml           # main ESPHome config (1282 lines)
 ├── weather-station.md             # this document
 ├── fonts/
 │   ├── win_crox5h.bdf             # clock font (18px, proportional)
@@ -245,6 +245,22 @@ Accepted micro-optimizations (kept): `byte_order: little_endian` on the `lvgl:` 
 
 `bit_depth: 6` on the hub75 display was also tested (slight FPS gain, under 2) but garbles colors on this panel and was reverted.
 
+### Screensaver — Bouncing Balls
+
+Screensaver overlay drawn in the same direct-to-framebuffer path as precipitation: square balls bouncing inside the free screen space (areas not covered by any widget). Enabled via the `Screensaver Mode` select (`none` / `bouncing balls`, restored after reboot).
+
+**Free space computation:** the YAML layer (1s interval) reads every `main_page` widget's bounding box via `lv_obj_get_coords()` (all of them are non-compound LVGL types, so `id(x)` is a raw `lv_obj_t*`), skips widgets carrying `LV_OBJ_FLAG_HIDDEN`, and pushes the rects to the component: `clear_exclusion_rects()` → `add_exclusion_rect()` → `commit_exclusion_rects()`. The component stays LVGL-agnostic — it only sees rectangles. `add_exclusion_rect()` expands each rect by a 1px margin (balls don't hug glyph edges) and clamps it to the panel; collapsed rects (e.g. emptied custom-text labels) block nothing. Rects are pushed every second regardless of mode, so label resizes (blinking outside temp, forecast changes, custom text edits) are tracked within 1s. Hidden widgets are skipped, so in extra-dim mode almost the whole panel is free (only the clock area stays excluded); fps_label is included when visible.
+
+**Motion:** each ball is an N×N sprite (N randomized per ball in [size min, size max], clamped to 1-5) with float position and velocity (px/s). The 20ms overlay tick advances positions in substeps capped at 1px (no tunneling through the 1-2px corridors between widget rows) and resolves axes independently: a blocked axis reflects its velocity component, so balls slide along widget edges. The screen border is a wall. Each wall bounce applies a random ±10° angle jitter to the whole velocity vector (prevents periodic looping trajectories — without it the bounce angle never changes); the reflected component is clamped to point away from the wall (an almost-tangent bounce would otherwise jitter back into it) and the vector is renormalized to the configured speed. Spawn direction avoids near-axis angles (`|vx|, |vy| ≥ 0.25 × speed`) to prevent pure horizontal/vertical ping-pong. Spawn position uses rejection sampling for a spot fitting the full sprite (50 tries per size), falling back to smaller sizes down to 1px (a 1px ball fits in any corridor). Colors are picked from a fixed 8-color vivid palette.
+
+**Ball-ball collisions** (optional, `Screensaver Collisions` switch, `RESTORE_DEFAULT_OFF`): circle approximation of the square sprites, equal-mass elastic collision — velocity components along the collision normal are swapped (speed magnitudes are preserved automatically), pairs already separating are skipped. Overlapping circles are pushed apart symmetrically; the push is only applied if the target spot is free (no shoving into widgets). O(n²) pair loop, trivial at the max ball count. The switch state is re-applied from `on_boot` (late priority) since switch restore does not fire `turn_on_action`.
+
+**Layout changes:** `commit_exclusion_rects()` revalidates live balls — any ball now inside a (grown) rect respawns at a random free spot. A speed change renormalizes live velocities (direction kept); size changes re-roll per-ball sizes (respawning balls that no longer fit). Balls are not drawn until the first rect commit arrives (≤1s after boot), so they never overlap widgets even with the mode restored at boot.
+
+**Coexistence with precipitation:** independent overlays appended to the same frame pixel list — if a rain drop and a ball land on the same pixel in one tick, the later write wins for that frame. Erase for both goes through the same background-snapshot restore. Turning the mode off clears the ball list; the next erase pass removes their pixels.
+
+Entities: `Screensaver Ball Count` (1-20, default 10), `Screensaver Speed` (2-60 px/s, default 30), `Screensaver Ball Size Min` (1-5, default 1), `Screensaver Ball Size Max` (1-5, default 1), `Screensaver Collisions` (switch, default off). If min > max the component swaps the bounds internally.
+
 ### Sun/Moon Arc
 
 Sun and moon position indicators travel along the **screen perimeter** — the projection of their circular sky path onto the rectangle edges. The middle of the screen (y = panel_height/2) represents the horizon.
@@ -373,6 +389,12 @@ All template sensors should have availability templates guarding against missing
 | Simulate precipitation | select | Options: "", "snow", "rain", "wet_snow" |
 | Simulated precip strength | number (slider) | 0.0-2.0, step 0.5 |
 | Simulated wind speed | number (slider) | 0.0-30.0, step 1.0 |
+| Screensaver Mode | select | "none" / "bouncing balls" — balls bounce in free space |
+| Screensaver Ball Count | number (slider) | 1-20, default 10 |
+| Screensaver Speed | number (slider) | 2-60 px/s, default 30 |
+| Screensaver Ball Size Min | number (slider) | 1-5 px, default 1 |
+| Screensaver Ball Size Max | number (slider) | 1-5 px, default 1 |
+| Screensaver Collisions | switch | Ball-ball elastic collisions, default off |
 | RGB Led | light (esp32_rmt_led_strip) | Onboard WS2812 LED |
 | Indicator TX | light (binary) | TX indicator LED |
 | Restart | button | Diagnostic restart |
@@ -406,6 +428,17 @@ struct Particle {
 struct Pixel {
     int16_t x, y;
     uint8_t r, g, b;
+};
+
+struct Ball {
+    float x, y;      // top-left of an N x N sprite (float)
+    float vx, vy;    // px/s
+    uint8_t size;    // sprite side
+    uint8_t r, g, b;
+};
+
+struct ExclusionRect {
+    int x1, y1, x2, y2;  // inclusive panel coords, 1px margin applied
 };
 ```
 
@@ -441,6 +474,18 @@ void set_sun_rising(const std::string &v);
 void set_sun_setting(const std::string &v);
 void set_moon_rising(const std::string &v);
 void set_moon_setting(const std::string &v);
+
+// Screensaver mode ("bouncing balls" activates)
+void set_screensaver_mode(const std::string &v);
+void set_screensaver_ball_count(int v);
+void set_screensaver_speed(float v);   // px/s, renormalizes live velocities
+void set_screensaver_size_min(int v);  // 1-5, re-rolls live ball sizes
+void set_screensaver_size_max(int v);  // 1-5, re-rolls live ball sizes
+
+// Exclusion rects pushed from the YAML layer every second
+void clear_exclusion_rects();
+void add_exclusion_rect(int x1, int y1, int x2, int y2);
+void commit_exclusion_rects();
 ```
 
 ### loop() method
@@ -448,7 +493,7 @@ void set_moon_setting(const std::string &v);
 Paces the 20ms overlay render tick (main loop runs at 1ms). Each tick:
 1. `refresh_sky_cache_()` — at most once per second: parses HA ISO datetime strings and precomputes sun/moon/horizon overlay pixels (cached in `sky_pixels_`)
 2. Erase phase — restores background snapshot words over all `prev_pixels_` positions (exact RGB565 restore, glyph-safe)
-3. Build phase — copies `sky_pixels_` and runs `update_particles_()` into `pixels_`
+3. Build phase — copies `sky_pixels_` and runs `update_particles_()` and `update_balls_()` into `pixels_`
 4. Draw phase — draws `pixels_` via `display->draw_pixels_at()` (1x1 RGB565), then `prev_pixels_` ← `pixels_`
 
 If no display is attached (legacy YAML-canvas configs), `loop()` only maintains `pixels_` for `get_pixels()` and never draws.
