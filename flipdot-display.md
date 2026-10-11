@@ -29,7 +29,44 @@ Frame time: single-wire ~10 us per dot + 300 us reset (~1.6 ms for 2 blocks, `up
 
 The 3x2 field (six modules, `cols: 3, rows: 2, module_order: [4, 2, 3, 5, 1, 6]`) running the clock — boot wipe + HH:MM + a second row driven by the `Bottom half mode` select (below); the full sketch is `flipdot-display.yaml`. Top row right-to-left: kit **#4** (factory window 193..256, pulse-then-coast firmware), clock **#2** (65..128, pulse-then-coast firmware), **#3** (129..192, stock firmware); bottom row left-to-right: **#5** (257..320), **#1** (1..64), **#6** (321..384), all on the pulse-then-coast firmware. Dirty tracking keeps the wire silent while the picture is static, so the reflashed modules idle at ~zero current and pulse their dots only when something changes; the stock-firmware module keeps paying holding current. Modules are hot-swappable across positions — decoder windows travel with them.
 
-The `Bottom half mode` select is restored across reboots and defaults to `pong`. `off` leaves the row black, `date` appends the day and month under the clock, `ant` / `pong` / `bricks` are the animated modes. The three of them step on one shared gate driven by the `Anim Step` number (1–60 s, floored at 1 s) — the STC8G's duty debounce filters anything faster, so the games are deliberately slow (the bench modes — boot wipe, exercise, walking pixel — keep their own 200 ms gate instead) — and dirty tracking keeps the wire silent between steps, since one step changes only a few dots. Every mode holds its state in function-local statics of the display lambda: switching the select away freezes it, switching back resumes. Pong plays itself: two 3 px paddles on the side edges track the ball, with a short random reaction stall after every serve, so a rally occasionally ends in a miss and a fresh serve from the middle (no score — an 8 px row has no room for digits). Brick breaker is horizontal: a 3 px paddle on the left edge, a 4x8 brick wall on the right; after every finished wall (when the cleared wall is rebuilt) the field is re-rendered rotated by 180°, so the paddle and wall columns wear out evenly across both halves of the row. Flat paddle returns are rerolled in both games, and bricks adds a stall watchdog that kicks the ball after 15 brickless steps, so no repeating orbit (e.g. a flat shuttle across the clamped paddle's middle row) can lock the endgame.
+The second block row is owned by the display-agnostic `screensaver` component (below): its own `Bottom half mode` select is restored across reboots and defaults to `pong`; `off` leaves the row black, `ant` / `pong` / `bricks` / `tetris` are the animated modes. The `Date` switch (a template switch like `Clock`) overrides the screensaver and appends the day and month under the clock. The four games step on one shared gate driven by the component's `Anim Step` number (1-60 s, floored at 1 s) — the STC8G's duty debounce filters anything faster, so the games are deliberately slow (the bench modes — boot wipe, exercise, walking pixel — keep their own 200 ms gate instead) — and dirty tracking keeps the wire silent between steps, since one step changes only a few dots.
+
+## Screensaver component
+
+A separate display-agnostic component (`components/screensaver/`) plays the animated second row: Langton's ant, pong, brick breaker and tetris. It is not a display platform — it draws through the standard display writer interface, so it attaches to *any* ESPHome display with one line in the display's lambda, and the games adapt to the field size (the whole display minus the offset):
+
+```yaml
+screensaver:
+  - id: saver
+    offset_y: 8            # the field's top-left corner on the display; 0 = whole display
+    step_interval: 10s     # the default step pace, floored at 1 s
+    select:                # optional entities; both restore across reboots
+      name: "Bottom half mode"
+    number:                # optional; the step pace in seconds, 1..60
+      name: "Anim Step"
+```
+
+and in the display's lambda (the clock sketch gives the component the second block row, 24x8):
+
+```yaml
+    lambda: |-
+      // ... bench modes, clock ...
+      if (id(date_on)) { /* the Date switch overrides the screensaver */ return; }
+      id(saver).draw(it);  // true when the mode took the frame (not Off)
+```
+
+`draw()` returns `true` when the mode is not `off`, so the lambda can render something else instead. The optional `select` entity switches the mode (Off / Ant / Pong / Bricks / Tetris) and the optional `number` entity sets the step pace in seconds; both are restored across reboots (the restore runs in the component's `setup()`, so the entity order does not matter). Without them the mode and the pace are fixed by the config; `set_mode()` / `set_step_interval()` are available for automations.
+
+Per-mode state lives in members of the component: switching the select away freezes a game, switching back resumes (an overdue step fires once immediately).
+
+- **Ant** — two Langton ants launched as a 180°-rotated pair: the pattern stays centrally symmetric forever (the flip/turn/move rules are rotation-equivariant). An ant inverts the cell it stands on (white -> turn right, black -> turn left) and steps forward, wrapping toroidally. One step inverts exactly 2 dots, so dirty tracking keeps the wire silent between steps.
+- **Pong** — self-playing: two 3 px paddles on the side edges track the ball, with a short random reaction stall after every serve, so a rally occasionally ends in a miss and a fresh serve from the middle (no score — a short row has no room for digits).
+- **Bricks** — horizontal brick breaker: a 3 px paddle on the left edge, a 4-wide brick wall on the right; after every finished wall the field is re-rendered rotated by 180°, so the paddle and wall columns wear out evenly across both halves of the field, and the new round starts with a fresh serve from the middle — the ball may be inside the old wall region when the last brick falls, and without the re-serve it would spawn inside the fresh wall and shred it from within.
+- **Tetris** — plays itself on its side: the well bottom is the left edge and pieces enter from the right, pre-rotated by a greedy placement AI that hard-drops every rotation/target-row pair onto a board copy at spawn and scores it with the classic weights (cleared lines, aggregate depth, holes, bumpiness); each piece appears already rotated on its AI-chosen row at the right edge and falls leftward one cell per tick, a full column clears on lock (a dirty-tracking display animates the collapse), and pieces come from a 7-bag. A spawn with no legal placement holds the full board for two ticks before wiping it and starting over.
+
+Flat paddle returns are rerolled in both ball games, and bricks adds a stall watchdog that kicks the ball after 25 brickless steps (more than any normal flight — a paddle return is up to ~23 — so ordinary returns are never kicked), so no repeating orbit (e.g. a flat shuttle across the clamped paddle's middle row) can lock the endgame. Tetris targets are fixed at spawn, so unlike the two ball games no orbit/stall watchdog is needed.
+
+Minimum field sizes: ant runs on anything, pong needs at least 4x4, bricks at least 8x4, tetris at least 5x5 with a height cap of 64 rows (column bitmaps).
 
 ## Configuration
 
@@ -38,7 +75,7 @@ external_components:
   - source:
       type: local
       path: components
-    components: [flipdot_display]
+    components: [flipdot_display, screensaver]
 
 display:
   - platform: flipdot_display

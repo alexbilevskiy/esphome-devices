@@ -28,6 +28,23 @@ struct Pixel {
   uint8_t b;
 };
 
+// Screensaver ball: square sprite of side `size`, position is the top-left
+// corner in float panel coordinates (drawn at rounded coordinates).
+struct Ball {
+  float x;
+  float y;
+  float vx, vy;  // px/s
+  uint8_t size;
+  uint8_t r, g, b;
+};
+
+// Widget bounding box in inclusive panel coordinates (1px margin already
+// applied by add_exclusion_rect). Balls bounce off these; the component never
+// talks to LVGL itself — the YAML layer pushes fresh rects.
+struct ExclusionRect {
+  int x1, y1, x2, y2;
+};
+
 class WeatherStation : public Component {
  public:
   void setup() override;
@@ -52,6 +69,22 @@ class WeatherStation : public Component {
   void set_sun_setting(const std::string &v) { this->sun_setting_ = v; }
   void set_moon_rising(const std::string &v) { this->moon_rising_ = v; }
   void set_moon_setting(const std::string &v) { this->moon_setting_ = v; }
+
+  // Screensaver (bouncing balls). Mode string comes from a HA select; active
+  // only when it equals "bouncing balls".
+  void set_screensaver_mode(const std::string &v);
+  void set_screensaver_ball_count(int v);
+  void set_screensaver_speed(float v);  // px/s, renormalizes live ball velocities
+  void set_screensaver_size_min(int v);
+  void set_screensaver_size_max(int v);
+  void set_screensaver_collisions(bool v) { this->screensaver_collisions_ = v; }
+
+  // Exclusion rects: YAML layer reads LVGL widget bounding boxes and pushes
+  // them here once per second (clear -> add... -> commit). commit also
+  // relocates balls that ended up inside a (grown) rect.
+  void clear_exclusion_rects() { this->rects_.clear(); }
+  void add_exclusion_rect(int x1, int y1, int x2, int y2);
+  void commit_exclusion_rects();
 
   // Called from the LVGL on_render_ready trigger after a real render: the LVGL
   // draw buffer now holds the composited UI frame. Copy it as the background
@@ -81,6 +114,20 @@ class WeatherStation : public Component {
   void angle_to_border_(float angle, int &x, int &y);
   void border_neighbors_(int x, int y, int out[][2], int &count);
   int64_t parse_iso_datetime_(const std::string &iso);
+
+  void update_balls_();
+  void spawn_ball_(Ball &b);
+  void ball_size_range_(int &smin, int &smax) const;
+  bool area_blocked_(int x1, int y1, int x2, int y2) const;
+  void reroll_ball_sizes_();
+  void jitter_ball_angle_(Ball &b);
+  // Wall bounce for one axis: reflect that axis' velocity, apply a random
+  // ±10° angle jitter (prevents periodic looping trajectories), clamp the
+  // reflected component to point away from the wall and renormalize to the
+  // configured speed. Recomputes the remaining substep deltas.
+  void bounce_ball_(Ball &b, bool horizontal, float inward, float dt, int steps, float &sx, float &sy);
+  // Equal-mass elastic collisions between balls (optional, switch-controlled)
+  void resolve_ball_collisions_();
 
   int panel_w_{128};
   int panel_h_{64};
@@ -115,6 +162,20 @@ class WeatherStation : public Component {
   std::string sun_setting_{};
   std::string moon_rising_{};
   std::string moon_setting_{};
+
+  // Screensaver state
+  std::vector<Ball> balls_{};
+  std::vector<ExclusionRect> rects_{};
+  int ball_count_{10};
+  float ball_speed_{30.0f};  // px/s
+  int ball_size_min_{1};
+  int ball_size_max_{1};
+  bool screensaver_active_{false};
+  bool screensaver_collisions_{false};
+  // Balls are not drawn until the YAML layer committed the first rect set,
+  // so they never overlap widgets after boot.
+  bool rects_committed_{false};
+  uint32_t last_balls_ms_{0};
 };
 
 }  // namespace esphome::weather_station
