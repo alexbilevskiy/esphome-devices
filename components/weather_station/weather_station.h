@@ -45,6 +45,13 @@ struct ExclusionRect {
   int x1, y1, x2, y2;
 };
 
+// Breakout mode destruction record: pixel position packed as y * panel_w + x
+// and birth tick (millis() / 100; wrap-safe unsigned delta comparison).
+struct HealRecord {
+  uint16_t pos;
+  uint16_t born;
+};
+
 class WeatherStation : public Component {
  public:
   void setup() override;
@@ -78,6 +85,7 @@ class WeatherStation : public Component {
   void set_screensaver_size_min(int v);
   void set_screensaver_size_max(int v);
   void set_screensaver_collisions(bool v) { this->screensaver_collisions_ = v; }
+  void set_screensaver_heal_time(float v);  // seconds, 0 = holes are permanent
 
   // Exclusion rects: YAML layer reads LVGL widget bounding boxes and pushes
   // them here once per second (clear -> add... -> commit). commit also
@@ -86,12 +94,20 @@ class WeatherStation : public Component {
   void add_exclusion_rect(int x1, int y1, int x2, int y2);
   void commit_exclusion_rects();
 
-  // Called from the LVGL on_render_ready trigger after a real render: the LVGL
-  // draw buffer now holds the composited UI frame. Copy it as the background
-  // snapshot, then redraw the current overlay pixels (the flush overwrote them
-  // in the dirty areas). With full_refresh: true the buffer is always the full
-  // screen; a mismatched w/h invalidates the snapshot instead of corrupting it.
-  void on_frame_composited(const uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h);
+  // Called from the LVGL on_flush_start trigger (before flush_cb copies the
+  // buffer to the panel): copy the buffer as the background snapshot, then
+  // draw the overlay pixels INTO the buffer so the flush carries the complete
+  // frame — the panel never shows a frame without the overlay (no blink).
+  // With full_refresh: true the buffer is always the full screen; a mismatched
+  // w/h invalidates the snapshot instead of corrupting it.
+  void on_flush_start(uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h);
+
+  // Called from the LVGL on_flush_finish trigger (after flush_cb returned):
+  // erase the overlay pixels from the buffer (restore background snapshot
+  // words) so the buffer is a clean UI frame again for the next snapshot
+  // copy. LVGL only re-renders dirty areas, leftover overlay pixels would
+  // otherwise be baked into the buffer forever.
+  void on_flush_finish(uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h);
 
   // Paced render tick rate (EMA), ~50 when running at the 20ms cadence.
   float get_render_fps() const { return this->render_fps_ema_; }
@@ -118,6 +134,9 @@ class WeatherStation : public Component {
   void update_balls_();
   void spawn_ball_(Ball &b);
   void ball_size_range_(int &smin, int &smax) const;
+  // Ball movement bounds: in breakout mode balls fly over widgets, so only
+  // the screen border stops them
+  bool ball_area_blocked_(int x1, int y1, int x2, int y2) const;
   bool area_blocked_(int x1, int y1, int x2, int y2) const;
   void reroll_ball_sizes_();
   void jitter_ball_angle_(Ball &b);
@@ -128,6 +147,15 @@ class WeatherStation : public Component {
   void bounce_ball_(Ball &b, bool horizontal, float inward, float dt, int steps, float &sx, float &sy);
   // Equal-mass elastic collisions between balls (optional, switch-controlled)
   void resolve_ball_collisions_();
+  // Breakout mode: a bounce destroys the widget pixels the ball hits
+  // (arcanoid-style), holes self-heal
+  void destroy_area_(int x1, int y1, int x2, int y2);
+  void heal_destroyed_(uint32_t now);
+  // Zero the bg_ words of destroyed pixels (after a fresh snapshot copy) and,
+  // when buf_data is given, the same positions in the LVGL draw buffer so the
+  // flush carries the holes to the panel
+  void apply_destroyed_(uint16_t *buf_data, size_t stride_px);
+  void clear_destroyed_();
 
   int panel_w_{128};
   int panel_h_{64};
@@ -172,6 +200,20 @@ class WeatherStation : public Component {
   int ball_size_max_{1};
   bool screensaver_active_{false};
   bool screensaver_collisions_{false};
+  bool balls_breakout_{false};
+  // Pixel collision modes (breakout + pixel bounce): balls bounce off live
+  // background pixels instead of widget bounding boxes; breakout additionally
+  // destroys the pixels it hits
+  bool balls_pixel_collisions_{false};
+
+  // Breakout destruction state: 1 bit per pixel (holes survive LVGL flushes
+  // via re-apply in on_flush_start) + heal records capped at 512 entries
+  std::unique_ptr<uint8_t[]> destroyed_bits_{};
+  std::vector<HealRecord> destroyed_list_{};
+  uint16_t heal_ticks_{100};  // heal time in 100 ms ticks; 0 = never heal
+  // Overlay pixels were drawn into the LVGL draw buffer and must be erased
+  // again in on_flush_finish (otherwise they get baked into the snapshot)
+  bool overlay_buf_dirty_{false};
   // Balls are not drawn until the YAML layer committed the first rect set,
   // so they never overlap widgets after boot.
   bool rects_committed_{false};

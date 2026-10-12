@@ -13,6 +13,11 @@ static const char *TYPE_RAIN = "rain";
 static const char *TYPE_WET_SNOW = "wet_snow";
 static const char *TYPE_SNOW = "snow";
 
+// Breakout mode: hole lifetime is configurable (Screensaver Heal Time, 0 =
+// permanent); birth ticks are millis()/100 and the list is capped — the
+// oldest holes force-heal on overflow when healing is enabled
+static const size_t DESTROYED_CAP = 512;
+
 // Vivid colors for screensaver balls
 static const uint8_t BALL_PALETTE[][3] = {
     {255, 64, 64},   {64, 255, 64},   {64, 128, 255}, {255, 224, 64},
@@ -33,6 +38,17 @@ static int rand_int(int min_val, int max_val) {
 
 static float rand_float() {
   return (float) std::rand() / ((float) RAND_MAX + 1.0f);
+}
+
+static bool test_destroyed_bit(const uint8_t *bits, int idx) {
+  return (bits[idx >> 3] >> (idx & 7)) & 1;
+}
+
+static void set_destroyed_bit(uint8_t *bits, int idx, bool value) {
+  if (value)
+    bits[idx >> 3] |= (uint8_t) (1u << (idx & 7));
+  else
+    bits[idx >> 3] &= (uint8_t) ~(1u << (idx & 7));
 }
 
 int64_t WeatherStation::parse_iso_datetime_(const std::string &iso) {
@@ -408,6 +424,8 @@ void WeatherStation::setup() {
   this->prev_pixels_.reserve(256);
   this->sky_pixels_.reserve(16);
   this->bg_ = std::make_unique<uint16_t[]>((size_t) this->panel_w_ * (size_t) this->panel_h_);
+  this->destroyed_bits_ = std::make_unique<uint8_t[]>(((size_t) this->panel_w_ * this->panel_h_ + 7) / 8);
+  std::memset(this->destroyed_bits_.get(), 0, ((size_t) this->panel_w_ * this->panel_h_ + 7) / 8);
   this->last_render_ms_ = millis() - 20;  // first render tick fires immediately
 }
 
@@ -420,27 +438,52 @@ void WeatherStation::draw_pixel_raw_(int x, int y, uint16_t color565) {
                                  display::COLOR_ORDER_RGB, display::COLOR_BITNESS_565, false);
 }
 
-void WeatherStation::on_frame_composited(const uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h) {
+void WeatherStation::on_flush_start(uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h) {
   if (this->bg_ == nullptr || data == nullptr)
     return;
   if (buf_w != (uint32_t) this->panel_w_ || buf_h != (uint32_t) this->panel_h_) {
     // Not a full-screen frame (partial render) — a snapshot copy would be
     // garbage. Invalidate instead of corrupting.
     this->bg_valid_ = false;
+    this->overlay_buf_dirty_ = false;
     return;
   }
   const size_t row_bytes = (size_t) this->panel_w_ * 2;
   for (int y = 0; y < this->panel_h_; y++) {
     std::memcpy(this->bg_.get() + (size_t) y * this->panel_w_, data + (size_t) y * stride_bytes, row_bytes);
   }
-  bool was_valid = this->bg_valid_;
   this->bg_valid_ = true;
-  if (!was_valid)
-    return;  // first snapshot: nothing drawn yet
-  // The LVGL flush overwrote our overlay pixels in the dirty areas; draw them back.
+  uint16_t *words = reinterpret_cast<uint16_t *>(data);
+  const size_t stride_px = stride_bytes / 2;
+  // Breakout destruction survives LVGL flushes: re-apply the holes to the
+  // fresh snapshot AND to the buffer, so the flush carries them to the panel
+  if (this->balls_breakout_)
+    this->apply_destroyed_(words, stride_px);
+  // Draw the overlay into the buffer before it is flushed: the panel receives
+  // the complete frame (UI + overlay) in one pass — no blink. The buffer is
+  // only re-rendered in dirty areas by LVGL, so the overlay must be erased
+  // again in on_flush_finish or it would be baked into future snapshots.
   for (const auto &p : this->prev_pixels_) {
-    this->draw_pixel_raw_(p.x, p.y, rgb888_to_rgb565(p.r, p.g, p.b));
+    if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
+      continue;
+    words[(size_t) p.y * stride_px + p.x] = rgb888_to_rgb565(p.r, p.g, p.b);
   }
+  this->overlay_buf_dirty_ = true;
+}
+
+void WeatherStation::on_flush_finish(uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h) {
+  if (!this->overlay_buf_dirty_ || data == nullptr || this->bg_ == nullptr || !this->bg_valid_)
+    return;
+  if (buf_w != (uint32_t) this->panel_w_ || buf_h != (uint32_t) this->panel_h_)
+    return;
+  uint16_t *words = reinterpret_cast<uint16_t *>(data);
+  const size_t stride_px = stride_bytes / 2;
+  for (const auto &p : this->prev_pixels_) {
+    if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
+      continue;
+    words[(size_t) p.y * stride_px + p.x] = this->bg_[(size_t) p.y * this->panel_w_ + p.x];
+  }
+  this->overlay_buf_dirty_ = false;
 }
 
 void WeatherStation::render_() {
@@ -671,8 +714,17 @@ void WeatherStation::update_particles_() {
 // ---------------------------------------------------------------- screensaver
 
 void WeatherStation::set_screensaver_mode(const std::string &v) {
-  bool active = (v == "bouncing balls");
+  bool active = (v == "bouncing balls" || v == "breakout" || v == "pixel bounce");
+  bool breakout = (v == "breakout");
+  bool pixel_collisions = (v == "breakout" || v == "pixel bounce");
+  // Any mode switch starts with a clean screen: holes heal on the next
+  // LVGL snapshot (bg_ is rewritten from it in full)
+  if (active != this->screensaver_active_ || breakout != this->balls_breakout_ ||
+      pixel_collisions != this->balls_pixel_collisions_)
+    this->clear_destroyed_();
   this->screensaver_active_ = active;
+  this->balls_breakout_ = breakout;
+  this->balls_pixel_collisions_ = pixel_collisions;
   if (active) {
     this->last_balls_ms_ = millis();
   } else {
@@ -714,6 +766,20 @@ void WeatherStation::set_screensaver_size_max(int v) {
   this->reroll_ball_sizes_();
 }
 
+void WeatherStation::set_screensaver_heal_time(float v) {
+  // 0 disables healing: holes stay until the mode is switched (which clears
+  // the destruction state). Slider range is 0-600 s.
+  if (v <= 0.0f) {
+    this->heal_ticks_ = 0;
+    return;
+  }
+  float ticks = v * 10.0f;  // heal ticks are 100 ms
+  if (ticks > 65535.0f)
+    ticks = 65535.0f;
+  uint16_t t = (uint16_t) roundf(ticks);
+  this->heal_ticks_ = (t < 1) ? 1 : t;
+}
+
 void WeatherStation::ball_size_range_(int &smin, int &smax) const {
   // Sliders may be crossed; treat the bounds symmetrically
   smin = std::min(this->ball_size_min_, this->ball_size_max_);
@@ -745,7 +811,7 @@ void WeatherStation::commit_exclusion_rects() {
   for (auto &b : this->balls_) {
     int ix = (int) std::roundf(b.x);
     int iy = (int) std::roundf(b.y);
-    if (this->area_blocked_(ix, iy, ix + b.size - 1, iy + b.size - 1))
+    if (this->ball_area_blocked_(ix, iy, ix + b.size - 1, iy + b.size - 1))
       this->spawn_ball_(b);
   }
 }
@@ -756,6 +822,25 @@ bool WeatherStation::area_blocked_(int x1, int y1, int x2, int y2) const {
   for (const auto &r : this->rects_) {
     if (x1 <= r.x2 && x2 >= r.x1 && y1 <= r.y2 && y2 >= r.y1)
       return true;
+  }
+  return false;
+}
+
+bool WeatherStation::ball_area_blocked_(int x1, int y1, int x2, int y2) const {
+  if (x1 < 0 || y1 < 0 || x2 >= this->panel_w_ || y2 >= this->panel_h_)
+    return true;  // screen border is a wall
+  if (!this->balls_pixel_collisions_)
+    return this->area_blocked_(x1, y1, x2, y2);
+  // Pixel collision modes (breakout, pixel bounce): widget pixels are solid —
+  // any live (non-black) background pixel under the sprite stops the ball;
+  // destroyed (zeroed) pixels are free
+  if (!this->bg_valid_)
+    return false;
+  for (int y = y1; y <= y2; y++) {
+    for (int x = x1; x <= x2; x++) {
+      if (this->bg_[(size_t) y * this->panel_w_ + x] != 0)
+        return true;
+    }
   }
   return false;
 }
@@ -789,7 +874,7 @@ void WeatherStation::spawn_ball_(Ball &b) {
     for (int tries = 0; tries < 50; tries++) {
       int x = rand_int(0, this->panel_w_ - size);
       int y = rand_int(0, this->panel_h_ - size);
-      if (!this->area_blocked_(x, y, x + size - 1, y + size - 1)) {
+      if (!this->ball_area_blocked_(x, y, x + size - 1, y + size - 1)) {
         b.x = (float) x;
         b.y = (float) y;
         b.size = (uint8_t) size;
@@ -810,7 +895,7 @@ void WeatherStation::reroll_ball_sizes_() {
     int size = rand_int(smin, smax);
     int ix = (int) std::roundf(b.x);
     int iy = (int) std::roundf(b.y);
-    if (this->area_blocked_(ix, iy, ix + size - 1, iy + size - 1)) {
+    if (this->ball_area_blocked_(ix, iy, ix + size - 1, iy + size - 1)) {
       this->spawn_ball_(b);  // new size AND new position
     } else {
       b.size = (uint8_t) size;
@@ -836,6 +921,7 @@ void WeatherStation::update_balls_() {
     return;
 
   uint32_t now = millis();
+  this->heal_destroyed_(now);
   float dt = (float) (now - this->last_balls_ms_) / 1000.0f;
   if (dt <= 0.0f || dt > 0.1f)
     dt = 0.02f;  // nominal 20ms tick; also covers the first tick after enable
@@ -856,20 +942,25 @@ void WeatherStation::update_balls_() {
 
     for (int s = 0; s < steps; s++) {
       // Axes are resolved independently: hitting a wall reflects only that
-      // axis' velocity, so the ball slides along widget edges
+      // axis' velocity, so the ball slides along widget edges. In breakout
+      // mode the hit also destroys the pixels the ball bounced off.
       int ix = (int) std::roundf(b.x);
       int iy = (int) std::roundf(b.y);
       int nx = (int) std::roundf(b.x + sx);
-      if (!this->area_blocked_(nx, iy, nx + b.size - 1, iy + b.size - 1)) {
+      if (!this->ball_area_blocked_(nx, iy, nx + b.size - 1, iy + b.size - 1)) {
         b.x += sx;
       } else {
+        if (this->balls_breakout_)
+          this->destroy_area_(nx, iy, nx + b.size - 1, iy + b.size - 1);
         this->bounce_ball_(b, true, sx, dt, steps, sx, sy);
       }
       ix = (int) std::roundf(b.x);
       int ny = (int) std::roundf(b.y + sy);
-      if (!this->area_blocked_(ix, ny, ix + b.size - 1, ny + b.size - 1)) {
+      if (!this->ball_area_blocked_(ix, ny, ix + b.size - 1, ny + b.size - 1)) {
         b.y += sy;
       } else {
+        if (this->balls_breakout_)
+          this->destroy_area_(ix, ny, ix + b.size - 1, ny + b.size - 1);
         this->bounce_ball_(b, false, sy, dt, steps, sx, sy);
       }
     }
@@ -958,18 +1049,102 @@ void WeatherStation::resolve_ball_collisions_() {
       float nby = b.y + ny * push;
       int ax = (int) std::roundf(nax);
       int ay = (int) std::roundf(nay);
-      if (!this->area_blocked_(ax, ay, ax + a.size - 1, ay + a.size - 1)) {
+      if (!this->ball_area_blocked_(ax, ay, ax + a.size - 1, ay + a.size - 1)) {
         a.x = nax;
         a.y = nay;
       }
       int bx = (int) std::roundf(nbx);
       int by = (int) std::roundf(nby);
-      if (!this->area_blocked_(bx, by, bx + b.size - 1, by + b.size - 1)) {
+      if (!this->ball_area_blocked_(bx, by, bx + b.size - 1, by + b.size - 1)) {
         b.x = nbx;
         b.y = nby;
       }
     }
   }
+}
+
+// ------------------------------------------------------------------ breakout
+
+// Arcanoid-style destruction: a bounce destroys the live (non-black) widget
+// pixels in the hit area. The hole is written into bg_ so every erase/restore
+// path (balls, rain) reproduces it for free, and the pixel becomes passable —
+// the ball bounces off glyphs and gnaws through them hit by hit.
+void WeatherStation::destroy_area_(int x1, int y1, int x2, int y2) {
+  if (!this->bg_valid_ || this->bg_ == nullptr || this->destroyed_bits_ == nullptr)
+    return;
+  if (x1 < 0)
+    x1 = 0;
+  if (y1 < 0)
+    y1 = 0;
+  if (x2 > this->panel_w_ - 1)
+    x2 = this->panel_w_ - 1;
+  if (y2 > this->panel_h_ - 1)
+    y2 = this->panel_h_ - 1;
+  for (int y = y1; y <= y2; y++) {
+    for (int x = x1; x <= x2; x++) {
+      size_t idx = (size_t) y * this->panel_w_ + x;
+      if (this->bg_[idx] == 0)
+        continue;  // background or already destroyed — nothing to destroy
+      if (test_destroyed_bit(this->destroyed_bits_.get(), (int) idx))
+        continue;  // already destroyed
+      set_destroyed_bit(this->destroyed_bits_.get(), (int) idx, true);
+      this->bg_[idx] = 0;
+      // Turn the panel pixel off immediately (the flush only carries the hole
+      // on the next LVGL render, up to ~1 s later)
+      this->draw_pixel_raw_(x, y, 0);
+      // Heal records are only useful when healing is enabled; a full list
+      // with healing on force-heals the oldest hole to make room
+      if (this->heal_ticks_ != 0 || this->destroyed_list_.size() < DESTROYED_CAP) {
+        if (this->destroyed_list_.size() >= DESTROYED_CAP)
+          this->destroyed_list_.erase(this->destroyed_list_.begin());  // force-heal oldest
+        HealRecord r{(uint16_t) idx, (uint16_t) (millis() / 100)};
+        this->destroyed_list_.push_back(r);
+      }
+    }
+  }
+}
+
+// Expire holes older than heal_ticks_ (0 disables healing entirely). The bit
+// is cleared here; the bg_ word and the panel pixel are restored by the next
+// LVGL snapshot + flush (the clock label invalidates once a second, which
+// guarantees the cadence).
+void WeatherStation::heal_destroyed_(uint32_t now) {
+  if (this->heal_ticks_ == 0 || this->destroyed_list_.empty())
+    return;
+  uint16_t now_ticks = (uint16_t) (now / 100);
+  size_t out = 0;
+  for (size_t i = 0; i < this->destroyed_list_.size(); i++) {
+    HealRecord &r = this->destroyed_list_[i];
+    if ((uint16_t) (now_ticks - r.born) >= this->heal_ticks_) {
+      set_destroyed_bit(this->destroyed_bits_.get(), r.pos, false);
+    } else {
+      this->destroyed_list_[out++] = r;
+    }
+  }
+  this->destroyed_list_.resize(out);
+}
+
+// Re-apply the destruction bitmap to a freshly copied snapshot (the flush
+// path rewrites the intact frame over the holes) and, when buf_data is given,
+// zero the same positions in the LVGL draw buffer so the flush carries the
+// holes to the panel. Called from on_flush_start.
+void WeatherStation::apply_destroyed_(uint16_t *buf_data, size_t stride_px) {
+  if (this->bg_ == nullptr || this->destroyed_bits_ == nullptr)
+    return;
+  const int total = this->panel_w_ * this->panel_h_;
+  for (int idx = 0; idx < total; idx++) {
+    if (!test_destroyed_bit(this->destroyed_bits_.get(), idx))
+      continue;
+    this->bg_[(size_t) idx] = 0;
+    if (buf_data != nullptr)
+      buf_data[(idx / this->panel_w_) * stride_px + (idx % this->panel_w_)] = 0;
+  }
+}
+
+void WeatherStation::clear_destroyed_() {
+  this->destroyed_list_.clear();
+  if (this->destroyed_bits_ != nullptr)
+    std::memset(this->destroyed_bits_.get(), 0, ((size_t) this->panel_w_ * this->panel_h_ + 7) / 8);
 }
 
 }  // namespace esphome::weather_station

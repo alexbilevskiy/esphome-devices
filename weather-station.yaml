@@ -345,12 +345,27 @@ lvgl:
   byte_order: little_endian
   on_render_ready:
     then:
+      - lambda: id(lvgl_frame_count) += 1;
+  # Before flush_cb copies the buffer to the panel: snapshot the clean UI
+  # frame, then draw the overlay INTO the buffer so the flush carries the
+  # complete frame — the panel never shows a frame without the overlay.
+  on_flush_start:
+    then:
       - lambda: |-
-          id(lvgl_frame_count) += 1;
           lv_draw_buf_t *buf = lv_display_get_buf_active(id(lvgl_ui).get_disp());
           if (buf != nullptr)
-            id(ws).on_frame_composited((const uint8_t *) buf->data, buf->header.stride,
-                                       buf->header.w, buf->header.h);
+            id(ws).on_flush_start((uint8_t *) buf->data, buf->header.stride,
+                                  buf->header.w, buf->header.h);
+  # After the flush: erase the overlay from the buffer (restore the snapshot
+  # words), otherwise leftover overlay pixels would be baked into the next
+  # snapshot — LVGL only re-renders dirty areas.
+  on_flush_finish:
+    then:
+      - lambda: |-
+          lv_draw_buf_t *buf = lv_display_get_buf_active(id(lvgl_ui).get_disp());
+          if (buf != nullptr)
+            id(ws).on_flush_finish((uint8_t *) buf->data, buf->header.stride,
+                                   buf->header.w, buf->header.h);
   pages:
     - id: main_page
       widgets:
@@ -582,8 +597,8 @@ interval:
             lv_label_set_text(id(custom_text_line2), "");
             lv_obj_remove_flag(id(fps_label), LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(id(fps_label),
-              str_sprintf("L:%u I:%u", id(lvgl_fps), i_fps).c_str());
-            ESP_LOGI("fps", "L:%u I:%u", id(lvgl_fps), i_fps);
+              str_sprintf("L:%u I:%u", (unsigned) id(lvgl_fps), (unsigned) i_fps).c_str());
+            ESP_LOGI("fps", "L:%u I:%u", (unsigned) id(lvgl_fps), (unsigned) i_fps);
           } else {
             lv_obj_add_flag(id(fps_label), LV_OBJ_FLAG_HIDDEN);
             if (!id(api_connected_global) && !id(extra_dim_global)) {
@@ -894,6 +909,8 @@ select:
     options:
       - "none"
       - "bouncing balls"
+      - "breakout"
+      - "pixel bounce"
     initial_option: "none"
     restore_value: true
     optimistic: true
@@ -977,6 +994,19 @@ number:
     on_value:
       then:
         - lambda: id(ws).set_screensaver_size_max((int) x);
+
+  - platform: template
+    name: "Screensaver Heal Time"
+    id: screensaver_heal_time
+    min_value: 0.0
+    max_value: 600.0
+    step: 1.0
+    initial_value: 10.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_screensaver_heal_time(x);
 
   - platform: template
     name: "Curve Lux 1"

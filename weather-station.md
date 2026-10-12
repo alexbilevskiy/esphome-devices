@@ -41,7 +41,8 @@ This split keeps the component LVGL-agnostic in the sense that it only talks to 
 
 - LVGL renders the static UI when widgets are invalidated (~2 times/s). The ESPHome main loop interval is set to 1ms (`App.set_loop_interval(1)` on boot) to minimize sleep overhead.
 - The `weather_station` component paces its own 20ms render tick inside `loop()`: erase the previous overlay frame, advance particle state, draw the new frame. All writes go to the HUB75 framebuffer via `draw_pixels_at()` (1x1 RGB565 words).
-- **Background snapshot:** on every real LVGL render (`on_render_ready` → `LV_EVENT_RENDER_READY`, fired only when something was actually rendered), the YAML lambda passes the LVGL draw buffer (`lv_display_get_buf_active()`) to `ws.on_frame_composited()`. The component copies it row-by-row (stride-aware, RGB565) into a background snapshot and redraws the current overlay pixels on top. `full_refresh: true` (single full-size buffer, FULL render mode) makes the buffer a persistent full-screen composited frame: only dirty areas are re-rendered into it, but the buffer always holds the complete frame — exactly what the HUB75 framebuffer holds before overlay drawing. A size guard rejects any snapshot whose dimensions don't match the panel (would be a partial-area render — copying it would corrupt the snapshot).
+- **Background snapshot:** on every LVGL flush (`on_flush_start` → `LV_EVENT_FLUSH_START`, sent immediately before `flush_cb` is called — `lv_refr.c` sends it around the `flush_cb` call), the YAML lambda passes the LVGL draw buffer (`lv_display_get_buf_active()`) to `ws.on_flush_start()`. The component copies it row-by-row (stride-aware, RGB565) into a background snapshot. `full_refresh: true` (single full-size buffer, FULL render mode) makes the buffer a persistent full-screen composited frame: only dirty areas are re-rendered into it, but the buffer always holds the complete frame — exactly what the HUB75 framebuffer holds before overlay drawing. A size guard rejects any snapshot whose dimensions don't match the panel (would be a partial-area render — copying it would corrupt the snapshot).
+- **Overlay baked into the flush (no blink):** the flush writes the UI frame into the panel, which would visibly blink for up to one 20ms tick until the overlay redrew itself. Fixed by drawing the overlay pixels **into the LVGL draw buffer** in `on_flush_start` (after the snapshot copy): the buffer already holds the rendered UI and is about to be copied to the panel, so the flush carries the complete frame (UI + overlay) in one pass. The panel never shows a frame without the overlay. Since LVGL only re-renders dirty areas, leftover overlay pixels would be baked into the buffer forever — `on_flush_finish` (`LV_EVENT_FLUSH_FINISH`, immediately after `flush_cb` returns) erases them by restoring the background snapshot words, so the buffer is a clean UI frame again for the next snapshot copy. This also works when a refresh cycle flushes multiple dirty areas (each flush pair is self-contained: copy → bake overlay → flush → erase). In breakout mode `on_flush_start` re-applies the destruction bitmap to both the fresh snapshot and the buffer, so the flush carries the holes too.
 - **Erase:** each particle's previous position is restored by writing the background snapshot word back — byte-for-byte the same RGB565 word, through the same `draw_pixels_at()` conversion path, so it reproduces the exact pixel that LVGL composited there (including glyphs under the particle). This is what makes the overlay artifact-free.
 - Before the first snapshot arrives (`bg_valid_ == false`), only drawing happens (no erase) — the HUB75 buffer is zeroed (black) at boot, so this is visually identical.
 - Labels are refreshed on two intervals: 1s for time-sensitive widgets (clock, date, temp outside blinking, FPS display), 5s for the rest.
@@ -226,7 +227,7 @@ Overlay updates at 20ms (50 FPS), paced inside the component's own `loop()` (mai
 
 **Current approach: direct-to-framebuffer overlay with LVGL-buffer background snapshot.** The key insight that unlocked it: with `full_refresh: true` (single full-size buffer, FULL render mode) the LVGL draw buffer is a persistent full-screen composited frame — dirty areas are re-rendered into it at screen coordinates, and the whole buffer is flushed each cycle. After a real render, `lv_display_get_buf_active()` holds the complete UI frame *without* overlay pixels (LVGL never saw them). Copying it (16 KiB RGB565) into the component's background snapshot provides the exact composited color under every particle — the piece both earlier attempts were missing. The snapshot is taken in `on_render_ready` (`LV_EVENT_RENDER_READY`, fired only when something was actually rendered — unlike `LV_EVENT_REFR_READY`, which fires every 16ms refr-timer cycle regardless), and the current overlay pixels are redrawn on top (the flush overwrote them).
 
-**First attempt of this approach was corrupted (fixed):** without `full_refresh`, PARTIAL render mode reshapes the draw buffer to each dirty area (`buf_area = inv_area`, area-sized stride, lv_refr.c:868-872), so the buffer held the last rendered *strip*, not an accumulated frame. The snapshot copy was garbage across the whole panel: screen-wide glitch pixels, particle erosion restored wrong colors, "jumping" widgets (ghost pixels over labels). Fixed by switching to `full_refresh: true` and adding a w/h guard in `on_frame_composited()` that invalidates the snapshot on any non-full-screen frame.
+**First attempt of this approach was corrupted (fixed):** without `full_refresh`, PARTIAL render mode reshapes the draw buffer to each dirty area (`buf_area = inv_area`, area-sized stride, lv_refr.c:868-872), so the buffer held the last rendered *strip*, not an accumulated frame. The snapshot copy was garbage across the whole panel: screen-wide glitch pixels, particle erosion restored wrong colors, "jumping" widgets (ghost pixels over labels). Fixed by switching to `full_refresh: true` and adding a w/h guard in the snapshot copy path (now `on_flush_start()`) that invalidates the snapshot on any non-full-screen frame.
 
 Result: LVGL renders ~2 times/s (≈18ms full-frame render+flush each) instead of 50 times/s (≈34ms each); the `lvgl` runtime avg drops from ~34.6ms to fractions of a millisecond. Overlay rendering costs ~150 1x1 `draw_pixels_at` calls per 20ms tick (sub-millisecond). Particle animation runs at a steady 50 FPS. Cost: +16 KiB internal RAM for the snapshot, −32 KiB ARGB8888 canvas buffer, full-frame flush only ~2 times/s.
 
@@ -247,7 +248,7 @@ Accepted micro-optimizations (kept): `byte_order: little_endian` on the `lvgl:` 
 
 ### Screensaver — Bouncing Balls
 
-Screensaver overlay drawn in the same direct-to-framebuffer path as precipitation: square balls bouncing inside the free screen space (areas not covered by any widget). Enabled via the `Screensaver Mode` select (`none` / `bouncing balls`, restored after reboot).
+Screensaver overlay drawn in the same direct-to-framebuffer path as precipitation: square balls bouncing inside the free screen space (areas not covered by any widget). Enabled via the `Screensaver Mode` select (`none` / `bouncing balls` / `breakout` / `pixel bounce`, restored after reboot).
 
 **Free space computation:** the YAML layer (1s interval) reads every `main_page` widget's bounding box via `lv_obj_get_coords()` (all of them are non-compound LVGL types, so `id(x)` is a raw `lv_obj_t*`), skips widgets carrying `LV_OBJ_FLAG_HIDDEN`, and pushes the rects to the component: `clear_exclusion_rects()` → `add_exclusion_rect()` → `commit_exclusion_rects()`. The component stays LVGL-agnostic — it only sees rectangles. `add_exclusion_rect()` expands each rect by a 1px margin (balls don't hug glyph edges) and clamps it to the panel; collapsed rects (e.g. emptied custom-text labels) block nothing. Rects are pushed every second regardless of mode, so label resizes (blinking outside temp, forecast changes, custom text edits) are tracked within 1s. Hidden widgets are skipped, so in extra-dim mode almost the whole panel is free (only the clock area stays excluded); fps_label is included when visible.
 
@@ -259,7 +260,11 @@ Screensaver overlay drawn in the same direct-to-framebuffer path as precipitatio
 
 **Coexistence with precipitation:** independent overlays appended to the same frame pixel list — if a rain drop and a ball land on the same pixel in one tick, the later write wins for that frame. Erase for both goes through the same background-snapshot restore. Turning the mode off clears the ball list; the next erase pass removes their pixels.
 
-Entities: `Screensaver Ball Count` (1-20, default 10), `Screensaver Speed` (2-60 px/s, default 30), `Screensaver Ball Size Min` (1-5, default 1), `Screensaver Ball Size Max` (1-5, default 1), `Screensaver Collisions` (switch, default off). If min > max the component swaps the bounds internally.
+**Breakout mode** (`Screensaver Mode` = `breakout`): widget pixels become solid — arcanoid-style. Exclusion rects are ignored; instead the ball collides with **live background pixels**: any non-black pixel (`bg_` word != 0 — glyph or icon) under the sprite bbox stops the ball (axis-separated bounce with the same ±10° jitter), while destroyed (zeroed) pixels are passable. The bounce also **destroys the pixels it hits**: the contact zone (target-position bbox) is cleared at the moment of impact — the destroyed pixels are turned off on the panel immediately (`draw_pixel_raw_` black in the same 20ms tick), so the text visibly crumbles hit by hit; the ball bounces off a glyph stroke and gnaws through the text hit by hit; a glyph "grows back" after healing and can be smashed again. Destruction state: a bitmap (1 bit/pixel, 1 KB internal RAM) + the hit pixels' `bg_` snapshot words are zeroed — from that moment every existing restore path (ball erase, rain erase) reproduces the holes for free, no extra drawing layer. Spawn position is pixel-checked too (a ball never spawns on a glyph); if changed text grows a glyph under a ball, the ball frees itself by smashing the contact zone over a few ticks. Holes self-heal after the configurable `Screensaver Heal Time` (seconds, default 10, restored after reboot; **0 disables healing** — holes stay until the mode is switched, which clears the destruction state): the heal pass clears expired bitmap bits (born ticks are `millis()/100`, wrap-safe comparison), and the `bg_` word + panel pixel are restored by the next LVGL render of that area + flush (the clock label invalidates once a second, guaranteeing the cadence), so the effective heal time is the setting + up to ~1 s. The destruction list (`HealRecord`: packed position + birth tick, 4 bytes) is capped at 512 entries — with healing on, the oldest holes force-heal on overflow; with healing off, overflow holes get no records and are permanent. Because the LVGL flush rewrites the intact frame over the holes, `on_flush_start` re-applies the destruction bitmap to both the fresh snapshot and the draw buffer, so the flush carries the holes to the panel. Any mode switch (including `bouncing balls` ↔ `breakout` ↔ `pixel bounce`) clears the destruction state and the screen repairs itself within ~1 s. The destruction list grows lazily (≤2 KB in active use).
+
+**Pixel bounce mode** (`Screensaver Mode` = `pixel bounce`): the hybrid of `bouncing balls` and `breakout` — balls bounce off **live background pixels** (glyph strokes and icons, not bounding boxes) exactly like in breakout, but nothing is destroyed: the environment stays intact. The pixel collision check (`ball_area_blocked_`) is shared between `breakout` and `pixel bounce` via the `balls_pixel_collisions_` flag; destruction and heal records exist only in breakout. Exclusion rects are ignored in this mode, so balls fly over empty zones inside widget rows and ricochet off the strokes themselves (no 1px margin — the bounce hugs glyphs). Spawn and the once-per-second revalidation are pixel-checked too: if changed text grows a glyph under a ball, it respawns to a free spot. All sliders (count, speed, sizes) and the collisions switch work the same as in `bouncing balls`.
+
+Entities: `Screensaver Ball Count` (1-20, default 10), `Screensaver Speed` (2-60 px/s, default 30), `Screensaver Ball Size Min` (1-5, default 1), `Screensaver Ball Size Max` (1-5, default 1), `Screensaver Heal Time` (0-600 s, default 10, 0 = permanent holes), `Screensaver Collisions` (switch, default off). If min > max the component swaps the bounds internally.
 
 ### Sun/Moon Arc
 
@@ -389,11 +394,12 @@ All template sensors should have availability templates guarding against missing
 | Simulate precipitation | select | Options: "", "snow", "rain", "wet_snow" |
 | Simulated precip strength | number (slider) | 0.0-2.0, step 0.5 |
 | Simulated wind speed | number (slider) | 0.0-30.0, step 1.0 |
-| Screensaver Mode | select | "none" / "bouncing balls" — balls bounce in free space |
+| Screensaver Mode | select | "none" / "bouncing balls" / "breakout" (widget pixels are solid — balls bounce off glyphs and destroy the pixels they hit; holes self-heal) / "pixel bounce" (pixel collisions, nothing destroyed) |
 | Screensaver Ball Count | number (slider) | 1-20, default 10 |
 | Screensaver Speed | number (slider) | 2-60 px/s, default 30 |
 | Screensaver Ball Size Min | number (slider) | 1-5 px, default 1 |
 | Screensaver Ball Size Max | number (slider) | 1-5 px, default 1 |
+| Screensaver Heal Time | number (slider) | 0-600 s (breakout), default 10; 0 = permanent holes |
 | Screensaver Collisions | switch | Ball-ball elastic collisions, default off |
 | RGB Led | light (esp32_rmt_led_strip) | Onboard WS2812 LED |
 | Indicator TX | light (binary) | TX indicator LED |
@@ -440,6 +446,11 @@ struct Ball {
 struct ExclusionRect {
     int x1, y1, x2, y2;  // inclusive panel coords, 1px margin applied
 };
+
+struct HealRecord {
+    uint16_t pos;   // y * panel_width + x
+    uint16_t born;  // millis() / 100 at destruction time
+};
 ```
 
 ### Public API
@@ -448,10 +459,15 @@ struct ExclusionRect {
 // Attach the display for direct-to-framebuffer overlay rendering (from on_boot)
 void set_display(display::Display *display);
 
-// Background snapshot sync: called from the LVGL on_render_ready trigger with
-// the LVGL draw buffer (RGB565, stride in bytes). Copies it into the internal
-// snapshot and redraws the current overlay pixels on top.
-void on_frame_composited(const uint8_t *data, uint32_t stride_bytes);
+// Flush-path hooks (from the LVGL on_flush_start / on_flush_finish display
+// triggers, with the LVGL draw buffer: RGB565, stride in bytes). flush_start:
+// copy the buffer into the background snapshot, then draw the overlay INTO
+// the buffer so the flush carries UI + overlay in one pass (no blink); in
+// breakout mode re-applies the destruction bitmap to snapshot and buffer.
+// flush_finish: erase the overlay from the buffer (restore snapshot words)
+// so it is a clean UI frame again for the next snapshot copy.
+void on_flush_start(uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h);
+void on_flush_finish(uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h);
 
 // Overlay render tick rate (EMA), ~50 at the 20ms cadence
 float get_render_fps() const;
@@ -475,7 +491,9 @@ void set_sun_setting(const std::string &v);
 void set_moon_rising(const std::string &v);
 void set_moon_setting(const std::string &v);
 
-// Screensaver mode ("bouncing balls" activates)
+// Screensaver mode: "bouncing balls" (rect-based collisions), "breakout"
+// (pixel collisions + destruction of hit pixels, arcanoid-style) or
+// "pixel bounce" (pixel collisions, environment stays intact)
 void set_screensaver_mode(const std::string &v);
 void set_screensaver_ball_count(int v);
 void set_screensaver_speed(float v);   // px/s, renormalizes live velocities
