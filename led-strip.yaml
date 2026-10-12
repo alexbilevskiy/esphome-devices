@@ -32,7 +32,7 @@ wifi:
   fast_connect: true
   post_connect_roaming: false
   power_save_mode: none
-  output_power: 8.5dbm
+  output_power: 20.5dbm
 
 button:
   - platform: restart
@@ -54,8 +54,13 @@ light:
     pin: GPIO1
     num_leds: 8
     name: "RGB CCT Led"
-    default_transition_length: 0s
-    cct_transition_speed: 0s
+    id: light_rgbcct
+    default_transition_length: 1s
+    cct_transition_speed: 1s
+    restore_mode: RESTORE_DEFAULT_OFF
+    color_interlock: true
+    on_turn_on:
+      light.turn_off: light_cct
 
   - platform: esp32_rmt_led_strip
     channel_colors: GRB
@@ -67,3 +72,31 @@ light:
     rmt_symbols: 48
     use_dma: false
     use_psram: false
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  - platform: cwww
+    name: "CCT Led"
+    id: light_cct
+    icon: "mdi:weather-sunny"
+    cold_white: light_cold
+    warm_white: light_warm
+    cold_white_color_temperature: 5500 K
+    warm_white_color_temperature: 2700 K
+    constant_brightness: false
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      light.turn_off: light_rgbcct
+
+output:
+  - id: light_warm
+    platform: ledc
+    pin: GPIO3
+    frequency: 19531Hz
+    min_power: 0.052892 # = (actual lowest brightness)^2.8 = (0.34)^2.8 = 0.008
+    zero_means_zero: true
+  - id: light_cold
+    platform: ledc
+    pin: GPIO2
+    frequency: 19531Hz
+    min_power: 0.052892
+    zero_means_zero: true
