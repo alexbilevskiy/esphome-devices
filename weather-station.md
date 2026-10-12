@@ -221,6 +221,26 @@ The `precip_active_` flag resets the spawn timer when precipitation starts, prev
 
 Overlay updates at 20ms (50 FPS), paced inside the component's own `loop()` (main loop runs at 1ms). Each tick: erase previous overlay pixels from the background snapshot, advance particle state, draw new pixels via `display->draw_pixels_at()`. Background snapshot is synced from the LVGL draw buffer on every real render (`on_render_ready`).
 
+#### Rain accumulation (water CA)
+
+Optional (`Rain Accumulation` switch, `RESTORE_DEFAULT_ON`, default on): rain drops no longer fly over the UI — they land on glyphs, pool on top and drip off the edges. Snow and wet-snow flakes always pass over as before; only `rain` drops (including the rain half of `wet_snow` mixing) interact with surfaces.
+
+**Two layers:**
+1. **Airborne drops** — the existing `Particle` system (speed, wind drift, timers unchanged). Added: a landing scan. After the wind drift is applied to `x`, the drop's vertical path (`y+1 .. y+distance` at the new column) is scanned: the first cell with a non-zero `bg_` word (glyph) or a non-zero water depth (existing puddle) ends the drop — it deposits 64–96 water units (random) into the water CA and is removed. Deposits climb up from the landing cell to the first air cell so water never sits inside a glyph (covers drops drifted into a glyph's side). With `bg_valid_ == false` or the switch off, drops pass through exactly as before.
+2. **Deposited water** — a cellular automaton on the 128x64 grid, one `uint8_t` depth per cell (0–255), double buffered (`water_`/`water_next_`, 2 KB internal RAM). One tick per 20ms render, rules read the previous buffer and write the new one, so every unit of water moves at most one cell per tick and overflow waves crawl along a glyph's top row instead of teleporting.
+
+**CA rules (top to bottom scan):**
+- **Bottom row is a drain** — water reaching it disappears (keeps the custom text area clean).
+- **Fall** — free cell below: transfer 1 cell/tick (~50 px/s, slower than the 100 px/s airborne rain so drips read as drips). Falling water is pushed one cell downwind with probability `horizontal_ratio` (the same quadratic wind curve as the drops).
+- **Spread** — solid or full cell below (resting on a glyph): cells above `WATER_SPREAD_THRESHOLD` (96) overflow sideways to the neighbor with the least water (windward side first, random order when calm), transferring up to half the excess capped at `WATER_SPREAD_MAX` (64), guarded by `WATER_SURFACE_TENSION` (8). The wave propagates ~1 cell/tick along the glyph's top row until it reaches an edge cell whose below is free — there it becomes falling water and drips off, cascading onto whatever is underneath (e.g. clock → date label → bottom).
+- **Evaporate** — every cell loses 1 unit per tick with p = 1/16: puddles dry out over tens of seconds after the rain stops.
+
+**Rendering:** cells with depth ≥ `WATER_DRAW_MIN` (32) are pushed into `pixels_` (before airborne drops and balls, so those win on shared pixels) with a depth-mapped rain-blue color: dim film at low depth → bright drop at 255 (g 80–150, b 180–255, matching the rain palette). The draw threshold also bounds the number of `draw_pixels_at` calls per tick.
+
+**Tunables** (constants at the top of `weather_station.cpp`): `WATER_DEPOSIT_MIN/MAX` 64/96, `WATER_SPREAD_THRESHOLD` 96, `WATER_SPREAD_MAX` 64, `WATER_SURFACE_TENSION` 8, `WATER_DRAW_MIN` 32, `WATER_EVAP_DIV` 16.
+
+**Integration:** no changes to the flush path — water pixels are regular overlay pixels in `prev_pixels_`, so the bake/erase/restore machinery works unchanged. Breakout holes are already zeroed in `bg_`, so drops and water pass through holes and settle only on live glyphs. Widget text changes take effect within 1s (snapshot refresh); water stranded in mid-air simply falls. Switching the feature off drains the CA (no stale water on re-enable).
+
 #### Performance profile and optimization history
 
 **Original canvas approach (replaced).** Measured with `runtime_stats:` (per-component loop times): the canvas-driven render path cost ~35ms per LVGL frame during precipitation (~26-29 effective FPS). Every `lv_canvas_set_px`/`lv_canvas.fill` call invalidates the whole full-screen canvas (`lv_obj_invalidate` inside lv_canvas.c, per LVGL docs "this function invalidates the canvas object every time"), so each 20ms tick forced a full-frame LVGL software render (background + all labels + ARGB8888 canvas alpha blend) plus the HUB75 per-pixel bit-plane scatter. This was the single dominant cost of the whole device (~92% of main-loop active time).
@@ -248,7 +268,7 @@ Accepted micro-optimizations (kept): `byte_order: little_endian` on the `lvgl:` 
 
 ### Screensaver — Bouncing Balls
 
-Screensaver overlay drawn in the same direct-to-framebuffer path as precipitation: square balls bouncing inside the free screen space (areas not covered by any widget). Enabled via the `Screensaver Mode` select (`none` / `bouncing balls` / `breakout` / `pixel bounce`, restored after reboot).
+Screensaver overlay drawn in the same direct-to-framebuffer path as precipitation: square balls bouncing inside the free screen space (areas not covered by any widget). Enabled via the `Screensaver Mode` select (`none` / `bouncing balls` / `breakout` / `pixel bounce` / `snake`, restored after reboot).
 
 **Free space computation:** the YAML layer (1s interval) reads every `main_page` widget's bounding box via `lv_obj_get_coords()` (all of them are non-compound LVGL types, so `id(x)` is a raw `lv_obj_t*`), skips widgets carrying `LV_OBJ_FLAG_HIDDEN`, and pushes the rects to the component: `clear_exclusion_rects()` → `add_exclusion_rect()` → `commit_exclusion_rects()`. The component stays LVGL-agnostic — it only sees rectangles. `add_exclusion_rect()` expands each rect by a 1px margin (balls don't hug glyph edges) and clamps it to the panel; collapsed rects (e.g. emptied custom-text labels) block nothing. Rects are pushed every second regardless of mode, so label resizes (blinking outside temp, forecast changes, custom text edits) are tracked within 1s. Hidden widgets are skipped, so in extra-dim mode almost the whole panel is free (only the clock area stays excluded); fps_label is included when visible.
 
@@ -265,6 +285,38 @@ Screensaver overlay drawn in the same direct-to-framebuffer path as precipitatio
 **Pixel bounce mode** (`Screensaver Mode` = `pixel bounce`): the hybrid of `bouncing balls` and `breakout` — balls bounce off **live background pixels** (glyph strokes and icons, not bounding boxes) exactly like in breakout, but nothing is destroyed: the environment stays intact. The pixel collision check (`ball_area_blocked_`) is shared between `breakout` and `pixel bounce` via the `balls_pixel_collisions_` flag; destruction and heal records exist only in breakout. Exclusion rects are ignored in this mode, so balls fly over empty zones inside widget rows and ricochet off the strokes themselves (no 1px margin — the bounce hugs glyphs). Spawn and the once-per-second revalidation are pixel-checked too: if changed text grows a glyph under a ball, it respawns to a free spot. All sliders (count, speed, sizes) and the collisions switch work the same as in `bouncing balls`.
 
 Entities: `Screensaver Ball Count` (1-20, default 10), `Screensaver Speed` (2-60 px/s, default 30), `Screensaver Ball Size Min` (1-5, default 1), `Screensaver Ball Size Max` (1-5, default 1), `Screensaver Heal Time` (0-600 s, default 10, 0 = permanent holes), `Screensaver Collisions` (switch, default off). If min > max the component swaps the bounds internally.
+
+### Screensaver — Snake
+
+Self-playing snake ported from the fhlcd `snake` mode of the local FH8626V200_LCD project (Go, 240x320 panel, 8px cells) — the "smart" AI level, adapted to this panel's UI. Selected via `Screensaver Mode` = `snake`; mutually exclusive with the ball modes (same select).
+
+**Board model:** the grid is the full panel at 1px resolution (128x64 = 8192 cells); a snake segment is 1px. Blocked cells are the panel border, the snake body, and **live widget pixels** (`bg_` word != 0 — glyph strokes and icons, the same predicate as breakout/pixel-bounce collisions). The snake respects the UI: it pathfinds around the clock, labels and icons, and dies if it hits one (classic wall death). The obstacle map is read from the background snapshot on every step, so it is always current (the snapshot is rewritten from the LVGL buffer on every flush, ~1s cadence via the clock refresh). Sky-arc pixels are overlay effects, not obstacles — the snake passes under/over them. The snake never covers text by construction: it dies on glyph contact instead of crossing.
+
+**AI (the fhlcd "smart" level plus a mistake probability):** per step, in order:
+1. BFS to the food over free cells; take the first path step. The neighbor expansion order is rotated randomly per call — equal-length routes (e.g. the two rows of a glyph "С" mouth) would otherwise always resolve the same way.
+2. **Mistake roll**: with probability `p` (the `Snake Skill` select: `careful` = 0, `normal` = 0.05, `reckless` = 0.2) the safety check is skipped for this step and the greedy BFS move is taken blindly.
+3. **Tail-reachability safety check** (the Go original's single-step `isSafeMove`): simulate the move (head advances, tail vacates its cell unless food is eaten) and BFS from the simulated head to the simulated tail; if the tail is unreachable, the move would wall the snake off and is refused.
+4. **Survival fallback** (when no path exists or the move was refused): evaluate all 4 directions with a flood fill (counting free reachable cells, tail cell exempt), pick the largest space; ties break toward the smaller Manhattan distance to the food.
+5. No movable direction (trapped, or a glyph grew over the body) → keep the direction → the step dies and resets.
+
+The mistake roll is what makes the snake mortal: on intermediate approach steps the check would pass anyway, so mistakes only ever matter at the eat step — exactly where they are lethal. In open space mistakes are free; near glyph pockets they occasionally take the fatal route. Death probability per pocket visit ≈ `p/(1+p)` (the random route tie-break contributes the other factor): ~5% per visit in `normal`, ~17% in `reckless`, 0 in `careful` — where the relocation triggers below take over instead.
+
+Example (modeled on the b10 "С" glyph, food in the bottom-right inner corner): the mouth is 2px tall. Entering via the top row leaves the bottom row as the only escape — which the body blocks after the eat — so an unchecked eat means the head coils through the ~5-cell left pocket and dies; entering via the bottom row leaves the top row free and the snake walks out. The random BFS tie-break makes the route a coin flip per approach, so a pocket visit ends in a safe eat, a refused eat (retreat and retry) or — with the mistake roll fired at the eat step — death.
+
+**Unreachable food (two relocation triggers):** if no path to the food exists for 25 consecutive steps (`SNAKE_STALE_LIMIT` — fully walled in by glyphs and the body), or the safety check refuses the eat move 5 times on the same food (`SNAKE_EAT_REJECT_LIMIT` — a fully fatal pocket would livelock the approach-refuse-retreat cycle in `careful` mode, where no mistake ever resolves it), the food is relocated (`ESP_LOGI "snake food unreachable, relocating"`). Food spawns on any free cell (rejection sampling, 1000 tries) — pocket apples are welcome, they make traps.
+
+**Search scratch:** body occupancy + visited stamps + BFS parents + BFS queue, `8+8+16+16 KB` (48 KB) at 128x64 (allocated once in `setup()` when the panel fits uint16_t packed positions, reused in place — no per-step allocations). Normal step: 1 BFS + 1 reachability; survival steps add up to 4 flood fills. Each search zeroes the 8KB visited array — a few percent CPU on the ESP32-S3 at up to 50 steps/s.
+
+**Deaths / spawning / food:**
+- Death: border, glyph, own body, or no legal move → `ESP_LOGI` with score/best/deaths, then respawn at a free cell (rejection sampling, linear-scan fallback). Score resets, best/deaths accumulate in RAM (lost on reboot — the Go original persisted best to a file; not ported).
+- Food: a red pixel spawned on any free cell (rejection sampling, 1000 tries) — pocket apples are welcome, they make traps. If no free cell exists, a `no food` sentinel puts the AI in permanent survival mode until the next respawn.
+- No HUD (the Go original had an optional score/deaths overlay): the panel UI is busy, score lives in the log. AI mistake level: the `Snake Skill` select.
+
+**Rendering:** each tick the food and the whole body are pushed into `pixels_` (last — above rain/water/balls on shared pixels). Body color is the original's gradient: hue drifts +7° per step, segments fan out +60° head-to-tail with saturation/value falling to 60% toward the tail; the head is white. Erase goes through the standard background-snapshot restore. The snake starts after the first valid snapshot (`bg_valid_`, ~1s after boot/mode switch) — before that every cell looks free and it would spawn inside a glyph.
+
+**Speed:** `Snake Speed` number entity, 5-200 px/s (step 5, default 50, restored after reboot). Step interval = `1000/speed` ms, clamped to >= 5ms; above 50 px/s several steps run per 20ms render tick (capped at 8 per tick). The original ran a fixed 100ms tick (10 px/s at its 8px cells) — the default here (50 px/s at 1px cells) matches that pace on this panel.
+
+**Mode switch:** entering `snake` clears the body (spawn on the first valid tick); leaving clears it too (the next erase pass restores the last frame's pixels). Score/best/deaths survive the switch in RAM.
 
 ### Sun/Moon Arc
 
@@ -394,13 +446,16 @@ All template sensors should have availability templates guarding against missing
 | Simulate precipitation | select | Options: "", "snow", "rain", "wet_snow" |
 | Simulated precip strength | number (slider) | 0.0-2.0, step 0.5 |
 | Simulated wind speed | number (slider) | 0.0-30.0, step 1.0 |
-| Screensaver Mode | select | "none" / "bouncing balls" / "breakout" (widget pixels are solid — balls bounce off glyphs and destroy the pixels they hit; holes self-heal) / "pixel bounce" (pixel collisions, nothing destroyed) |
+| Rain Accumulation | switch | Rain drops land on glyphs, pool on top and drip off the edges (water CA). Off = pass-through over the UI. Default on. |
+| Screensaver Mode | select | "none" / "bouncing balls" / "breakout" (widget pixels are solid — balls bounce off glyphs and destroy the pixels they hit; holes self-heal) / "pixel bounce" (pixel collisions, nothing destroyed) / "snake" (self-playing snake; widget pixels are walls) |
 | Screensaver Ball Count | number (slider) | 1-20, default 10 |
 | Screensaver Speed | number (slider) | 2-60 px/s, default 30 |
 | Screensaver Ball Size Min | number (slider) | 1-5 px, default 1 |
 | Screensaver Ball Size Max | number (slider) | 1-5 px, default 1 |
 | Screensaver Heal Time | number (slider) | 0-600 s (breakout), default 10; 0 = permanent holes |
 | Screensaver Collisions | switch | Ball-ball elastic collisions, default off |
+| Snake Speed | number (slider) | 5-200 px/s, default 50 (snake mode step rate) |
+| Snake Skill | select | Mistake probability per step: `careful` (0%) / `normal` (5%) / `reckless` (20%), default `normal` |
 | RGB Led | light (esp32_rmt_led_strip) | Onboard WS2812 LED |
 | Indicator TX | light (binary) | TX indicator LED |
 | Restart | button | Diagnostic restart |
@@ -485,6 +540,10 @@ void set_precip_type(int v);
 void set_precip_strength(float v);
 void set_wind_speed_real(int v);
 
+// Rain accumulation toggle (HA switch): drops land on glyphs, pool and drip
+// via the water CA; off = pass-through. Switching off drains the CA.
+void set_rain_accumulation(bool v);
+
 // Sky data setters (from HA text sensors)
 void set_sun_rising(const std::string &v);
 void set_sun_setting(const std::string &v);
@@ -511,7 +570,7 @@ void commit_exclusion_rects();
 Paces the 20ms overlay render tick (main loop runs at 1ms). Each tick:
 1. `refresh_sky_cache_()` — at most once per second: parses HA ISO datetime strings and precomputes sun/moon/horizon overlay pixels (cached in `sky_pixels_`)
 2. Erase phase — restores background snapshot words over all `prev_pixels_` positions (exact RGB565 restore, glyph-safe)
-3. Build phase — copies `sky_pixels_` and runs `update_particles_()` and `update_balls_()` into `pixels_`
+3. Build phase — copies `sky_pixels_`, runs the rain-water CA tick (`update_water_()`, deposits + water pixel output), then `update_particles_()` and `update_balls_()` into `pixels_`
 4. Draw phase — draws `pixels_` via `display->draw_pixels_at()` (1x1 RGB565), then `prev_pixels_` ← `pixels_`
 
 If no display is attached (legacy YAML-canvas configs), `loop()` only maintains `pixels_` for `get_pixels()` and never draws.

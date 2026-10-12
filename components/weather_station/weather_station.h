@@ -72,6 +72,10 @@ class WeatherStation : public Component {
   void set_precip_strength(float v) { this->prec_strength_ = v; }
   void set_wind_speed_real(int v) { this->wind_speed_ = v; }
 
+  // Rain accumulation: rain drops land on glyphs, pool on top and drip off
+  // the edges (water CA instead of flying over the UI). Off = pass-through.
+  void set_rain_accumulation(bool v);
+
   void set_sun_rising(const std::string &v) { this->sun_rising_ = v; }
   void set_sun_setting(const std::string &v) { this->sun_setting_ = v; }
   void set_moon_rising(const std::string &v) { this->moon_rising_ = v; }
@@ -86,6 +90,17 @@ class WeatherStation : public Component {
   void set_screensaver_size_max(int v);
   void set_screensaver_collisions(bool v) { this->screensaver_collisions_ = v; }
   void set_screensaver_heal_time(float v);  // seconds, 0 = holes are permanent
+
+  // Snake screensaver (Screensaver Mode = "snake"): self-playing snake on the
+  // 1px panel grid. Live widget pixels (bg_ != 0) and the panel border are
+  // walls — the snake dies on contact and respawns at a free cell. Speed in
+  // px/s (step interval = 1000 / speed).
+  void set_snake_speed(float px_per_s);
+
+  // Snake Skill select: per-step probability of skipping the safety check
+  // ("careful" = 0, "normal" = 0.05, "reckless" = 0.2) — the source of
+  // mortality for an otherwise near-perfect AI
+  void set_snake_skill(const std::string &v);
 
   // Exclusion rects: YAML layer reads LVGL widget bounding boxes and pushes
   // them here once per second (clear -> add... -> commit). commit also
@@ -123,6 +138,11 @@ class WeatherStation : public Component {
   void refresh_sky_cache_();
   void draw_pixel_raw_(int x, int y, uint16_t color565);
   void update_particles_();
+  void update_water_(float wind_ratio);
+  void deposit_water_(int x, int y, uint8_t amount);
+  // Quadratic wind drift ratio (0..1 px sideways per px fallen), shared by
+  // the particle landing scan and the water CA
+  float wind_horizontal_ratio_() const;
   void update_sky_border_();
   void sky_position_(int64_t rise, int64_t set, int64_t now, int &x, int &y, bool &visible);
   void sky_neighbors_(int x, int y, int out[][2], int &count);
@@ -157,6 +177,34 @@ class WeatherStation : public Component {
   void apply_destroyed_(uint16_t *buf_data, size_t stride_px);
   void clear_destroyed_();
 
+  // Snake screensaver: BFS to food with a tail-reachability safety check plus
+  // a flood-fill survival fallback — the fhlcd snake "smart" AI level, with a
+  // per-step mistake probability (Snake Skill): occasionally the check is
+  // skipped and the greedy route is taken blindly, which inside a glyph
+  // pocket is a death trap. The obstacle map is the live background snapshot:
+  // widget pixels are walls.
+  void update_snake_();
+  bool snake_step_once_();
+  void snake_reset_();
+  void snake_die_();
+  void snake_spawn_food_();
+  void snake_steer_();
+  void snake_survival_steer_();
+  bool snake_can_move_(int dx, int dy) const;
+  // Port of isSafeMove/simulateMove/canReach: simulate one move (the tail
+  // vacates its cell unless the move eats food) and check that the simulated
+  // head can still reach the simulated tail — the move must not wall the
+  // snake in
+  bool snake_is_safe_move_(int nx, int ny);
+  bool snake_can_reach_(uint16_t from, uint16_t to);
+  // BFS start -> target; on success returns the first path step in `next`.
+  // Neighbor expansion order is rotated randomly per call so equal-length
+  // routes (e.g. the two rows of a glyph mouth) vary between attempts.
+  bool snake_bfs_next_(uint16_t start, uint16_t target, uint16_t &next);
+  int snake_flood_fill_(int sx, int sy);
+  bool snake_cell_blocked_(int x, int y) const;
+  bool snake_cell_free_(uint16_t idx, uint16_t exempt) const;
+
   int panel_w_{128};
   int panel_h_{64};
 
@@ -167,6 +215,13 @@ class WeatherStation : public Component {
   // color under the particle (including glyphs).
   std::unique_ptr<uint16_t[]> bg_{};
   bool bg_valid_{false};
+
+  // Rain accumulation CA: water depth per panel cell (0-255), double
+  // buffered so every unit of water moves at most one cell per tick.
+  // 2 KB internal RAM total.
+  std::unique_ptr<uint8_t[]> water_{};
+  std::unique_ptr<uint8_t[]> water_next_{};
+  bool rain_accumulation_{true};
 
   std::vector<Particle> particles_{};
   std::vector<Pixel> pixels_{};
@@ -218,6 +273,36 @@ class WeatherStation : public Component {
   // so they never overlap widgets after boot.
   bool rects_committed_{false};
   uint32_t last_balls_ms_{0};
+
+  // Snake screensaver state. Score/best/deaths live in RAM only (no
+  // persistence). Body cells are packed positions y * panel_w + x.
+  bool snake_active_{false};
+  std::vector<uint16_t> snake_body_{};  // head at [0], tail at the back
+  uint16_t snake_food_{0xFFFF};         // 0xFFFF = no free cell for food
+  int8_t snake_dir_x_{1};
+  int8_t snake_dir_y_{0};
+  uint16_t snake_interval_ms_{20};  // step interval = 1000 / speed px/s
+  uint32_t snake_last_step_ms_{0};
+  int snake_score_{0};
+  int snake_best_{0};
+  int snake_deaths_{0};
+  float snake_hue_{120.0f};
+  // Search scratch shared by BFS / flood fill (48 KB at 128x64): body
+  // occupancy, per-search visited stamps, BFS parents and the BFS queue.
+  // Allocated once in setup() and reused in place — no per-step allocations.
+  std::unique_ptr<uint8_t[]> snake_occ_{};
+  std::unique_ptr<uint8_t[]> snake_visited_{};
+  std::unique_ptr<uint16_t[]> snake_parent_{};
+  std::unique_ptr<uint16_t[]> snake_queue_{};
+  // Consecutive steps with no path to the food; at SNAKE_STALE_LIMIT the
+  // food is relocated (it can be fully walled in by glyphs and the body)
+  int snake_food_stale_{0};
+  // Rejected eat moves on the current food; at SNAKE_EAT_REJECT_LIMIT the
+  // food is relocated (with mistakes disabled a fully fatal pocket would
+  // livelock the approach-refuse-retreat cycle forever)
+  int snake_food_rejects_{0};
+  // Probability of skipping the safety check per step (Snake Skill select)
+  float snake_mistake_p_{0.05f};
 };
 
 }  // namespace esphome::weather_station

@@ -18,6 +18,31 @@ static const char *TYPE_SNOW = "snow";
 // oldest holes force-heal on overflow when healing is enabled
 static const size_t DESTROYED_CAP = 512;
 
+// Rain accumulation (water CA). Cell depth is 0-255: a landing drop deposits
+// DEPOSIT units, cells resting on a glyph overflow sideways above
+// SPREAD_THRESHOLD, cells below DRAW_MIN are an invisible film that only
+// evaporates. All tunables live here.
+static const uint8_t WATER_DEPOSIT_MIN = 64;
+static const uint8_t WATER_DEPOSIT_MAX = 96;
+static const uint8_t WATER_SPREAD_THRESHOLD = 96;
+static const uint8_t WATER_SPREAD_MAX = 64;
+static const uint8_t WATER_SURFACE_TENSION = 8;
+static const uint8_t WATER_DRAW_MIN = 32;
+static const int WATER_EVAP_DIV = 16;  // evaporation: -1 per tick with p = 1/16
+
+// Snake food sentinel: no free cell for food on the whole panel (spawn
+// failed) — the AI then steers in survival mode only
+static const uint16_t SNAKE_NO_FOOD = 0xFFFF;
+
+// Snake food: if no path to the food exists for this many consecutive steps
+// (it can be fully walled in by glyphs and the snake body), it is relocated
+static const int SNAKE_STALE_LIMIT = 25;
+
+// Snake food: after this many rejected eat moves on the same food (the
+// safety check refuses it every time), it is relocated — with mistakes
+// disabled a fully fatal pocket would otherwise livelock forever
+static const int SNAKE_EAT_REJECT_LIMIT = 5;
+
 // Vivid colors for screensaver balls
 static const uint8_t BALL_PALETTE[][3] = {
     {255, 64, 64},   {64, 255, 64},   {64, 128, 255}, {255, 224, 64},
@@ -426,6 +451,19 @@ void WeatherStation::setup() {
   this->bg_ = std::make_unique<uint16_t[]>((size_t) this->panel_w_ * (size_t) this->panel_h_);
   this->destroyed_bits_ = std::make_unique<uint8_t[]>(((size_t) this->panel_w_ * this->panel_h_ + 7) / 8);
   std::memset(this->destroyed_bits_.get(), 0, ((size_t) this->panel_w_ * this->panel_h_ + 7) / 8);
+  this->water_ = std::make_unique<uint8_t[]>((size_t) this->panel_w_ * (size_t) this->panel_h_);
+  this->water_next_ = std::make_unique<uint8_t[]>((size_t) this->panel_w_ * (size_t) this->panel_h_);
+  // Snake search scratch (48 KB at 128x64): only when the packed cell
+  // position fits uint16_t and never collides with the SNAKE_NO_FOOD
+  // sentinel (y * panel_w + x < 0xFFFF)
+  const size_t total_cells = (size_t) this->panel_w_ * (size_t) this->panel_h_;
+  if (total_cells < 0xFFFF) {
+    this->snake_occ_ = std::make_unique<uint8_t[]>(total_cells);
+    this->snake_visited_ = std::make_unique<uint8_t[]>(total_cells);
+    this->snake_parent_ = std::make_unique<uint16_t[]>(total_cells);
+    this->snake_queue_ = std::make_unique<uint16_t[]>(total_cells);
+    std::memset(this->snake_occ_.get(), 0, total_cells);
+  }
   this->last_render_ms_ = millis() - 20;  // first render tick fires immediately
 }
 
@@ -507,8 +545,10 @@ void WeatherStation::render_() {
   // Compute the new frame
   this->pixels_.clear();
   this->pixels_.insert(this->pixels_.end(), this->sky_pixels_.begin(), this->sky_pixels_.end());
+  this->update_water_(this->wind_horizontal_ratio_());
   this->update_particles_();
   this->update_balls_();
+  this->update_snake_();
 
   // Draw the new frame
   for (const auto &p : this->pixels_) {
@@ -549,6 +589,18 @@ void WeatherStation::loop() {
   this->render_();
 }
 
+float WeatherStation::wind_horizontal_ratio_() const {
+  // Quadratic wind drift: ratio peaks at 1.0 px/px (45 deg) at wind_max,
+  // clamped above it. Panel-wide horizontal travel: (wind/9)^2 * 64 px.
+  int wind = this->wind_speed_;
+  if (!this->simulate_precip_.empty() && this->simulate_wind_speed_ > 0)
+    wind = (int) this->simulate_wind_speed_;
+  if (wind <= 0)
+    return 0.0f;
+  float w = std::min((float) wind / 9.0f, 1.0f);
+  return w * w;
+}
+
 void WeatherStation::get_color_for_precip_(const char *type, uint8_t &r, uint8_t &g, uint8_t &b) {
   if (type == TYPE_RAIN) {
     r = 0;
@@ -573,7 +625,6 @@ void WeatherStation::get_color_for_precip_(const char *type, uint8_t &r, uint8_t
 void WeatherStation::update_particles_() {
   int prec_type = this->prec_type_;
   float prec_strength = this->prec_strength_;
-  int wind_speed = this->wind_speed_;
 
   if (!this->simulate_precip_.empty()) {
     if (this->simulate_precip_ == "rain") {
@@ -584,9 +635,6 @@ void WeatherStation::update_particles_() {
       prec_type = 3;
     }
     prec_strength = this->simulate_precip_strength_;
-    if (this->simulate_wind_speed_ > 0) {
-      wind_speed = (int) this->simulate_wind_speed_;
-    }
   }
 
   if (prec_type == 0 || prec_strength <= 0) {
@@ -618,14 +666,8 @@ void WeatherStation::update_particles_() {
   }
   float interval_ms = (this->panel_h_ / (max_drops * spawn_speed)) * 1000.0f;
 
-  // Quadratic wind drift: ratio peaks at 1.0 px/px (45 deg) at wind_max,
-  // clamped above it. Panel-wide horizontal travel: (wind/9)^2 * 64 px.
-  const float wind_max = 9.0f;
-  float horizontal_ratio = 0.0f;
-  if (wind_speed > 0) {
-    float w = std::min((float) wind_speed / wind_max, 1.0f);
-    horizontal_ratio = w * w;
-  }
+  // Quadratic wind drift (shared with the water CA)
+  float horizontal_ratio = this->wind_horizontal_ratio_();
 
   uint32_t now = millis();
 
@@ -687,13 +729,49 @@ void WeatherStation::update_particles_() {
     this->get_color_for_precip_(f.type, f.r, f.g, f.b);
 
     if (f.type == TYPE_RAIN) {
-      f.y += distance;
+      // Apply the wind drift first so the landing scan runs in the drop's
+      // actual column
       if (horizontal_ratio > 0.0f) {
         f.h_accum += (float) distance * horizontal_ratio;
         int dx = (int) f.h_accum;
         f.x += dx;
         f.h_accum -= dx;
       }
+      // Rain accumulation: the drop dies on the first glyph (or water) pixel
+      // in its path and feeds the water CA instead of flying over the UI.
+      // Only rain drops land; snow and wet-snow flakes pass over as before.
+      if (this->rain_accumulation_ && this->bg_valid_ && this->water_ != nullptr) {
+        int land_y = -1;
+        bool merge = false;
+        for (int d = 1; d <= distance; d++) {
+          int yy = (int) f.y + d;
+          if (yy >= this->panel_h_)
+            break;
+          if (yy < 0 || f.x < 0 || f.x >= this->panel_w_)
+            continue;
+          size_t idx = (size_t) yy * this->panel_w_ + (int) f.x;
+          if (this->bg_[idx] != 0) {
+            land_y = yy;
+            merge = false;
+            break;
+          }
+          if (this->water_[idx] > 0) {
+            land_y = yy;
+            merge = true;
+            break;
+          }
+        }
+        if (land_y >= 0) {
+          uint8_t amount = (uint8_t) rand_int(WATER_DEPOSIT_MIN, WATER_DEPOSIT_MAX);
+          if (merge)
+            this->deposit_water_((int) f.x, land_y, amount);
+          else
+            this->deposit_water_((int) f.x, land_y - 1, amount);
+          this->particles_.erase(this->particles_.begin() + i);
+          continue;
+        }
+      }
+      f.y += distance;
     } else {
       f.y += distance;
       f.x += rand_int(-1, 1);
@@ -711,12 +789,154 @@ void WeatherStation::update_particles_() {
   }
 }
 
+// ---------------------------------------------------------------- rain water
+
+void WeatherStation::set_rain_accumulation(bool v) {
+  if (v == this->rain_accumulation_)
+    return;
+  this->rain_accumulation_ = v;
+  // Switching off drains the CA so no stale water pops up on re-enable
+  if (!v && this->water_ != nullptr) {
+    std::memset(this->water_.get(), 0, (size_t) this->panel_w_ * (size_t) this->panel_h_);
+    std::memset(this->water_next_.get(), 0, (size_t) this->panel_w_ * (size_t) this->panel_h_);
+  }
+}
+
+// Deposit water into the CA at (x, y). Water only ever sits in air cells
+// (bg_ word == 0), so if the target is inside a glyph (a drop drifted into
+// its side) climb up to the first free cell above it.
+void WeatherStation::deposit_water_(int x, int y, uint8_t amount) {
+  if (this->water_ == nullptr)
+    return;
+  if (x < 0 || x >= this->panel_w_)
+    return;
+  while (y >= 0 && this->bg_valid_ && this->bg_[(size_t) y * this->panel_w_ + x] != 0)
+    y--;
+  if (y < 0)
+    return;
+  size_t idx = (size_t) y * this->panel_w_ + x;
+  int v = this->water_[idx] + amount;
+  if (v > 255)
+    v = 255;
+  this->water_[idx] = (uint8_t) v;
+}
+
+// One CA tick (20ms) for the deposited rain water. Double buffered: rules
+// read the previous state (water_) and write the new one (water_next_), so
+// every unit of water moves at most one cell per tick and overflow waves
+// crawl along a glyph's top row instead of teleporting to its edge.
+//
+// Rules per cell, top to bottom:
+// - bottom row is a drain (everything reaching it disappears)
+// - free cell below: fall 1 cell/tick (~50 px/s, slower than the airborne
+//   rain so drips read as drips); falling water is pushed downwind with
+//   probability horizontal_ratio
+// - solid (or full) cell below: rest on the glyph; above SPREAD_THRESHOLD
+//   overflow sideways to the neighbor with less water (windward side first),
+//   until the wave reaches an edge cell whose below is free — there it
+//   becomes falling water and drips off the glyph, cascading onto whatever
+//   is underneath
+// - evaporation dries puddles over tens of seconds after the rain stops
+void WeatherStation::update_water_(float wind_ratio) {
+  if (!this->rain_accumulation_ || this->water_ == nullptr || this->water_next_ == nullptr)
+    return;
+  const int w = this->panel_w_;
+  const int h = this->panel_h_;
+  const size_t total = (size_t) w * (size_t) h;
+  std::memcpy(this->water_next_.get(), this->water_.get(), total);
+
+  const bool solids = this->bg_valid_;
+  auto is_solid = [&](int x, int y) -> bool {
+    return solids && this->bg_[(size_t) y * w + x] != 0;
+  };
+
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      int cur = this->water_[(size_t) y * w + x];
+      if (cur == 0)
+        continue;
+      // Water this cell received from other cells earlier in this tick
+      // (fall from above, sideways overflow) — must survive our own move
+      int on_top = (int) this->water_next_[(size_t) y * w + x] - cur;
+      if (y == h - 1) {
+        this->water_next_[(size_t) y * w + x] = 0;
+        continue;
+      }
+
+      bool below_solid = is_solid(x, y + 1);
+      int below_w = this->water_[(size_t) (y + 1) * w + x];
+
+      if (!below_solid && below_w < 255) {
+        // Fall; wind can push the falling water one cell sideways. Subtract
+        // the transfer (not assign) — this cell may have already received
+        // water from above or the side in this tick.
+        int tx = x;
+        if (wind_ratio > 0.0f && rand_float() < wind_ratio && x + 1 < w &&
+            !is_solid(x + 1, y + 1))
+          tx = x + 1;
+        uint8_t &dst = this->water_next_[(size_t) (y + 1) * w + tx];
+        int move = std::min(cur, 255 - (int) dst);
+        dst = (uint8_t) (dst + move);
+        this->water_next_[(size_t) y * w + x] = (uint8_t) (cur + on_top - move);
+      } else if (cur > WATER_SPREAD_THRESHOLD) {
+        // Resting on a glyph: overflow sideways above the threshold. Only
+        // the previous state's water (cur) is redistributed — water received
+        // from other cells this tick stays put and moves on their next tick.
+        int rest = cur;
+        int order[2] = {1, -1};
+        if (wind_ratio <= 0.0f && rand_int(0, 1) == 1) {
+          order[0] = -1;
+          order[1] = 1;
+        }
+        for (int oi = 0; oi < 2 && rest > WATER_SPREAD_THRESHOLD; oi++) {
+          int nx = x + order[oi];
+          if (nx < 0 || nx >= w || is_solid(nx, y))
+            continue;
+          uint8_t &nb = this->water_next_[(size_t) y * w + nx];
+          if (rest - (int) nb <= WATER_SURFACE_TENSION)
+            continue;
+          int t = (rest - (int) nb) / 2;
+          if (t > WATER_SPREAD_MAX)
+            t = WATER_SPREAD_MAX;
+          nb = (uint8_t) (nb + t);
+          rest -= t;
+        }
+        this->water_next_[(size_t) y * w + x] = (uint8_t) (cur + on_top - (cur - rest));
+      }
+      // Otherwise: thin film below the spread threshold just sits until
+      // evaporation eats it
+    }
+  }
+
+  for (size_t i = 0; i < total; i++) {
+    uint8_t &v = this->water_next_[i];
+    if (v > 0 && (std::rand() % WATER_EVAP_DIV) == 0)
+      v--;
+  }
+
+  this->water_.swap(this->water_next_);
+
+  // Draw: depth-mapped rain-blue, dim film -> bright drop. Pushed before the
+  // airborne drops and balls so those win on shared pixels.
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      uint8_t v = this->water_[(size_t) y * w + x];
+      if (v < WATER_DRAW_MIN)
+        continue;
+      uint8_t g = (uint8_t) (80 + (int) v * 70 / 255);
+      uint8_t b = (uint8_t) (180 + (int) v * 75 / 255);
+      this->pixels_.push_back({(int16_t) x, (int16_t) y, 0, g, b});
+    }
+  }
+}
+
 // ---------------------------------------------------------------- screensaver
 
 void WeatherStation::set_screensaver_mode(const std::string &v) {
   bool active = (v == "bouncing balls" || v == "breakout" || v == "pixel bounce");
   bool breakout = (v == "breakout");
   bool pixel_collisions = (v == "breakout" || v == "pixel bounce");
+  bool snake = (v == "snake");
   // Any mode switch starts with a clean screen: holes heal on the next
   // LVGL snapshot (bg_ is rewritten from it in full)
   if (active != this->screensaver_active_ || breakout != this->balls_breakout_ ||
@@ -725,6 +945,15 @@ void WeatherStation::set_screensaver_mode(const std::string &v) {
   this->screensaver_active_ = active;
   this->balls_breakout_ = breakout;
   this->balls_pixel_collisions_ = pixel_collisions;
+  if (snake != this->snake_active_) {
+    this->snake_active_ = snake;
+    // Entering: the snake spawns on the first render tick with a valid
+    // background snapshot (the widget map must exist before pathfinding
+    // can run). Leaving: the next erase pass restores the last frame's
+    // snake pixels. Score/best/deaths survive the switch in RAM.
+    this->snake_body_.clear();
+    this->snake_food_ = SNAKE_NO_FOOD;
+  }
   if (active) {
     this->last_balls_ms_ = millis();
   } else {
@@ -1145,6 +1374,527 @@ void WeatherStation::clear_destroyed_() {
   this->destroyed_list_.clear();
   if (this->destroyed_bits_ != nullptr)
     std::memset(this->destroyed_bits_.get(), 0, ((size_t) this->panel_w_ * this->panel_h_ + 7) / 8);
+}
+
+// ---------------------------------------------------------------------- snake
+
+// HSV -> RGB888 (h in degrees [0, 360), s/v in [0, 1]); the s = 0 case
+// (snake head) falls out naturally: c = 0 -> r = g = b = v
+static void hsv_to_rgb(float h, float s, float v, uint8_t &r, uint8_t &g, uint8_t &b) {
+  float c = v * s;
+  float hp = h / 60.0f;
+  if (hp >= 6.0f)
+    hp -= 6.0f;
+  float x = c * (1.0f - std::fabs(std::fmod(hp, 2.0f) - 1.0f));
+  float r1 = 0, g1 = 0, b1 = 0;
+  if (hp < 1.0f) {
+    r1 = c;
+    g1 = x;
+  } else if (hp < 2.0f) {
+    r1 = x;
+    g1 = c;
+  } else if (hp < 3.0f) {
+    g1 = c;
+    b1 = x;
+  } else if (hp < 4.0f) {
+    g1 = x;
+    b1 = c;
+  } else if (hp < 5.0f) {
+    r1 = x;
+    b1 = c;
+  } else {
+    r1 = c;
+    b1 = x;
+  }
+  float m = v - c;
+  r = (uint8_t) std::round((r1 + m) * 255.0f);
+  g = (uint8_t) std::round((g1 + m) * 255.0f);
+  b = (uint8_t) std::round((b1 + m) * 255.0f);
+}
+
+void WeatherStation::set_snake_speed(float px_per_s) {
+  // Slider range is 5-200 px/s. Above 50 px/s several steps run per 20ms
+  // render tick (interval clamped to >= 5 ms).
+  if (px_per_s < 5.0f)
+    px_per_s = 5.0f;
+  if (px_per_s > 200.0f)
+    px_per_s = 200.0f;
+  int interval = (int) std::round(1000.0f / px_per_s);
+  if (interval < 5)
+    interval = 5;
+  this->snake_interval_ms_ = (uint16_t) interval;
+}
+
+void WeatherStation::set_snake_skill(const std::string &v) {
+  // "careful": never skip the check; "normal": 5% mistakes per step;
+  // "reckless": 20%. Unknown values fall back to normal.
+  if (v == "careful")
+    this->snake_mistake_p_ = 0.0f;
+  else if (v == "reckless")
+    this->snake_mistake_p_ = 0.2f;
+  else
+    this->snake_mistake_p_ = 0.05f;
+}
+
+// Blocked cell for movement / spawn / food: panel border, snake body or a
+// live widget pixel (the background snapshot IS the obstacle map — it is
+// rewritten from the LVGL buffer on every flush, so it is always current).
+bool WeatherStation::snake_cell_blocked_(int x, int y) const {
+  if (x < 0 || x >= this->panel_w_ || y < 0 || y >= this->panel_h_)
+    return true;  // panel border is a wall
+  size_t idx = (size_t) y * this->panel_w_ + x;
+  if (this->snake_occ_ != nullptr && this->snake_occ_[idx])
+    return true;  // snake body
+  return this->bg_valid_ && this->bg_[idx] != 0;  // live widget pixel
+}
+
+// Free for pathfinding: same predicate, with one exempt cell (the BFS target
+// or the vacating tail — both are reachable/occupied-but-leaving cells).
+bool WeatherStation::snake_cell_free_(uint16_t idx, uint16_t exempt) const {
+  if (idx == exempt)
+    return true;
+  if (this->snake_occ_ != nullptr && this->snake_occ_[idx])
+    return false;
+  return !(this->bg_valid_ && this->bg_[idx] != 0);
+}
+
+void WeatherStation::update_snake_() {
+  if (!this->snake_active_ || this->snake_occ_ == nullptr)
+    return;
+  // The obstacle map must exist before the first spawn: without a snapshot
+  // every cell would look free and the snake would spawn inside a glyph
+  if (!this->bg_valid_) {
+    this->snake_body_.clear();
+    this->snake_food_ = SNAKE_NO_FOOD;
+    return;
+  }
+  if (this->snake_body_.empty()) {
+    this->snake_reset_();
+    if (this->snake_body_.empty())
+      return;  // no free cell on the whole panel — retry on later ticks
+    this->snake_last_step_ms_ = millis();
+  }
+
+  // Step pacing: accumulate steps due (interval can be shorter than the
+  // 20ms render tick), capped so a pause never spawns a catch-up burst
+  uint32_t now = millis();
+  uint32_t interval = this->snake_interval_ms_;
+  if (interval < 1)
+    interval = 1;
+  int due = (int) ((now - this->snake_last_step_ms_) / interval);
+  if (due > 8)
+    due = 8;
+  bool died = false;
+  for (int s = 0; s < due && !died; s++) {
+    this->snake_last_step_ms_ += interval;
+    died = !this->snake_step_once_();
+  }
+  if (died) {
+    // Fresh snake gets a full interval before its first step
+    this->snake_last_step_ms_ = now;
+  }
+
+  // Draw the current state every render tick (pixels_ is rebuilt each tick
+  // by render_()). Food first — the body wins shared pixels.
+  const int w = this->panel_w_;
+  if (this->snake_food_ != SNAKE_NO_FOOD)
+    this->pixels_.push_back({(int16_t) (this->snake_food_ % w),
+                             (int16_t) (this->snake_food_ / w), 255, 0, 0});
+  const size_t n = this->snake_body_.size();
+  for (size_t i = 0; i < n; i++) {
+    // Gradient body (port of the fhlcd snake render): hue drifts +7 deg per
+    // step, segments fan out +60 deg head to tail, saturation and value fall
+    // off toward the tail; the head is plain white
+    float t = (float) i / (float) n;
+    float hue = std::fmod(this->snake_hue_ + t * 60.0f, 360.0f);
+    float sat = 1.0f - t * 0.4f;
+    float val = 1.0f - t * 0.4f;
+    if (i == 0) {
+      sat = 0.0f;
+      val = 1.0f;
+    }
+    uint8_t r, g, b;
+    hsv_to_rgb(hue, sat, val, r, g, b);
+    uint16_t pos = this->snake_body_[i];
+    this->pixels_.push_back({(int16_t) (pos % w), (int16_t) (pos / w), r, g, b});
+  }
+}
+
+// One AI step. Returns false if the snake died (already reset by snake_die_).
+bool WeatherStation::snake_step_once_() {
+  this->snake_steer_();
+
+  const int w = this->panel_w_;
+  uint16_t head = this->snake_body_[0];
+  int hx = head % w;
+  int hy = head / w;
+  int nx = hx + this->snake_dir_x_;
+  int ny = hy + this->snake_dir_y_;
+
+  if (this->snake_cell_blocked_(nx, ny)) {
+    this->snake_die_();
+    return false;
+  }
+
+  uint16_t nh = (uint16_t) (ny * w + nx);
+  this->snake_body_.insert(this->snake_body_.begin(), nh);
+  this->snake_occ_[nh] = 1;
+  if (nh == this->snake_food_) {
+    this->snake_score_++;
+    this->snake_spawn_food_();
+  } else {
+    uint16_t tail = this->snake_body_.back();
+    this->snake_body_.pop_back();
+    this->snake_occ_[tail] = 0;
+  }
+  this->snake_hue_ = std::fmod(this->snake_hue_ + 7.0f, 360.0f);
+  return true;
+}
+
+void WeatherStation::snake_die_() {
+  this->snake_deaths_++;
+  if (this->snake_score_ > this->snake_best_)
+    this->snake_best_ = this->snake_score_;
+  ESP_LOGI(TAG, "snake died: score=%d, best=%d, deaths=%d", this->snake_score_,
+           this->snake_best_, this->snake_deaths_);
+  this->snake_reset_();
+}
+
+void WeatherStation::snake_reset_() {
+  const int w = this->panel_w_;
+  const int total = w * this->panel_h_;
+  this->snake_score_ = 0;
+  this->snake_dir_x_ = 1;
+  this->snake_dir_y_ = 0;
+  this->snake_food_ = SNAKE_NO_FOOD;
+  this->snake_body_.clear();
+  if (this->snake_occ_ == nullptr)
+    return;
+  std::memset(this->snake_occ_.get(), 0, (size_t) total);
+
+  // Spawn the head at a free cell: rejection sampling first, then a linear
+  // scan as the fallback (board nearly full)
+  uint16_t head = SNAKE_NO_FOOD;
+  for (int i = 0; i < 200; i++) {
+    uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+    if (this->snake_cell_free_(idx, SNAKE_NO_FOOD)) {
+      head = idx;
+      break;
+    }
+  }
+  if (head == SNAKE_NO_FOOD) {
+    for (uint16_t idx = 0; idx < (uint16_t) total; idx++) {
+      if (this->snake_cell_free_(idx, SNAKE_NO_FOOD)) {
+        head = idx;
+        break;
+      }
+    }
+  }
+  if (head == SNAKE_NO_FOOD)
+    return;  // panel fully covered — retry on later ticks
+  this->snake_body_.push_back(head);
+  this->snake_occ_[head] = 1;
+  this->snake_spawn_food_();
+}
+
+void WeatherStation::snake_spawn_food_() {
+  const int w = this->panel_w_;
+  // Any free cell goes — pocket apples are welcome, they make death traps
+  for (int i = 0; i < 1000; i++) {
+    uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+    if (this->snake_cell_free_(idx, SNAKE_NO_FOOD)) {
+      this->snake_food_ = idx;
+      this->snake_food_stale_ = 0;
+      this->snake_food_rejects_ = 0;
+      return;
+    }
+  }
+  this->snake_food_ = SNAKE_NO_FOOD;  // board full — steer in survival mode
+}
+
+// Port of the fhlcd snake "smart" AI level plus a mistake probability
+// (Snake Skill): follow the BFS path to the food, but normally only if the
+// move keeps the tail reachable (the snake cannot wall itself off). With
+// probability snake_mistake_p_ the check is skipped for one step — mistakes
+// are free in the open and lethal near glyph pockets, which is exactly where
+// deaths should come from. Refused moves fall back to flood-fill survival.
+void WeatherStation::snake_steer_() {
+  const int w = this->panel_w_;
+  uint16_t head = this->snake_body_[0];
+  int hx = head % w;
+  int hy = head / w;
+
+  uint16_t next;
+  if (this->snake_food_ != SNAKE_NO_FOOD &&
+      this->snake_bfs_next_(head, this->snake_food_, next)) {
+    int dx = (int) (next % w) - hx;
+    int dy = (int) (next / w) - hy;
+    if (this->snake_can_move_(dx, dy)) {
+      // Mistake roll: skip the safety check with probability p. Intermediate
+      // approach steps pass the check anyway — mistakes only ever matter at
+      // the eat step, so they accumulate exactly where they are lethal
+      bool mistake = (rand_float() < this->snake_mistake_p_);
+      if (mistake || this->snake_is_safe_move_(next % w, next / w)) {
+        this->snake_dir_x_ = (int8_t) dx;
+        this->snake_dir_y_ = (int8_t) dy;
+        this->snake_food_stale_ = 0;
+        return;
+      }
+      // The check refused the move. If it was the eat move itself, this food
+      // may be unreachable-by-construction: count refusals and relocate after
+      // several of them (with mistakes off, a fully fatal pocket would
+      // livelock the approach-refuse-retreat cycle forever)
+      if (next == this->snake_food_) {
+        this->snake_food_rejects_++;
+        if (this->snake_food_rejects_ >= SNAKE_EAT_REJECT_LIMIT) {
+          ESP_LOGI(TAG, "snake food unreachable, relocating (score=%d)", this->snake_score_);
+          this->snake_spawn_food_();  // resets both counters
+          return;
+        }
+      }
+      this->snake_survival_steer_();
+      return;
+    }
+  }
+  // No path to the food (walled in by glyphs and the body): survive, and
+  // relocate the food if this drags on
+  this->snake_food_stale_++;
+  if (this->snake_food_stale_ >= SNAKE_STALE_LIMIT) {
+    ESP_LOGI(TAG, "snake food unreachable, relocating (score=%d)", this->snake_score_);
+    this->snake_spawn_food_();  // also resets the stale counter
+    return;
+  }
+  this->snake_survival_steer_();
+}
+
+// Port of canMove: no reversing into the neck (a 1-length snake may reverse),
+// no leaving the panel, no moving into a blocked cell.
+bool WeatherStation::snake_can_move_(int dx, int dy) const {
+  if (this->snake_body_.size() > 1 && dx == -this->snake_dir_x_ && dy == -this->snake_dir_y_)
+    return false;
+  const int w = this->panel_w_;
+  uint16_t head = this->snake_body_[0];
+  int nx = (int) (head % w) + dx;
+  int ny = (int) (head / w) + dy;
+  return !this->snake_cell_blocked_(nx, ny);
+}
+
+// Port of isSafeMove/simulateMove/canReach: simulate one move (head to
+// (nx, ny); the tail vacates its cell unless the move eats food) and check
+// that the simulated head can still reach the simulated tail — the move must
+// not wall the snake in. The occ array is juggled in place: the simulated
+// body differs from the real one by +newHead (not marked yet — the caller
+// verified it via canMove) and -old tail (cleared here and restored after).
+bool WeatherStation::snake_is_safe_move_(int nx, int ny) {
+  const int w = this->panel_w_;
+  uint16_t nh = (uint16_t) (ny * w + nx);
+  size_t n = this->snake_body_.size();
+  uint16_t tail = this->snake_body_.back();
+
+  bool eating = (nh == this->snake_food_);
+  // The old tail cell is vacated by the simulated move — treat it as free
+  this->snake_occ_[tail] = 0;
+  uint16_t target;
+  if (eating) {
+    // Food eaten: the tail stays, the simulated tail is the old tail
+    target = tail;
+  } else if (n >= 2) {
+    // Tail moved up one segment: the simulated tail is body[n-2]
+    target = this->snake_body_[n - 2];
+  } else {
+    // A 1-length snake cannot trap itself
+    this->snake_occ_[tail] = 1;
+    return true;
+  }
+  bool ok = this->snake_can_reach_(nh, target);
+  this->snake_occ_[tail] = 1;  // restore
+  return ok;
+}
+
+// Port of canReach: BFS from `from` to `to` over free cells; `to` is exempt
+// from the blocked check (it is occupied in occ but is the destination).
+bool WeatherStation::snake_can_reach_(uint16_t from, uint16_t to) {
+  if (from == to)
+    return true;
+  if (this->snake_visited_ == nullptr || this->snake_queue_ == nullptr)
+    return false;
+  const int w = this->panel_w_;
+  const int total = w * this->panel_h_;
+  uint8_t *visited = this->snake_visited_.get();
+  uint16_t *queue = this->snake_queue_.get();
+  std::memset(visited, 0, (size_t) total);
+
+  size_t qh = 0, qt = 0;
+  visited[from] = 1;
+  queue[qt++] = from;
+  while (qh < qt) {
+    uint16_t cur = queue[qh++];
+    if (cur == to)
+      return true;
+    int cx = cur % w;
+    int cy = cur / w;
+    for (int i = 0; i < 4; i++) {
+      static const int8_t DX[4] = {1, -1, 0, 0};
+      static const int8_t DY[4] = {0, 0, 1, -1};
+      int nx = cx + DX[i];
+      int ny = cy + DY[i];
+      if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
+        continue;
+      uint16_t nb = (uint16_t) (ny * w + nx);
+      if (visited[nb])
+        continue;
+      if (!this->snake_cell_free_(nb, to))
+        continue;
+      visited[nb] = 1;
+      queue[qt++] = nb;
+    }
+  }
+  return false;
+}
+
+// Port of bfs: BFS from start to target storing parents, then reconstruct
+// only the first step of the path (path[1]) — the next cell to move to.
+// The target is exempt from the blocked check (Go: delete(blocked, target)).
+// The neighbor expansion order is rotated randomly per call: equal-length
+// routes (e.g. the two rows of a glyph "С" mouth) would otherwise be resolved
+// identically every time.
+bool WeatherStation::snake_bfs_next_(uint16_t start, uint16_t target, uint16_t &next) {
+  if (start == target)
+    return false;
+  if (this->snake_visited_ == nullptr || this->snake_queue_ == nullptr ||
+      this->snake_parent_ == nullptr)
+    return false;
+  const int w = this->panel_w_;
+  const int total = w * this->panel_h_;
+  uint8_t *visited = this->snake_visited_.get();
+  uint16_t *parent = this->snake_parent_.get();
+  uint16_t *queue = this->snake_queue_.get();
+  std::memset(visited, 0, (size_t) total);
+
+  static const int8_t DX[4] = {1, -1, 0, 0};
+  static const int8_t DY[4] = {0, 0, 1, -1};
+  int8_t dx[4], dy[4];
+  const int rot = rand_int(0, 3);
+  for (int i = 0; i < 4; i++) {
+    dx[i] = DX[(i + rot) & 3];
+    dy[i] = DY[(i + rot) & 3];
+  }
+
+  size_t qh = 0, qt = 0;
+  visited[start] = 1;
+  parent[start] = SNAKE_NO_FOOD;
+  queue[qt++] = start;
+  while (qh < qt) {
+    uint16_t cur = queue[qh++];
+    if (cur == target) {
+      // Walk the parent chain back to the cell whose parent is the start
+      uint16_t c = target;
+      while (parent[c] != start) c = parent[c];
+      next = c;
+      return true;
+    }
+    int cx = cur % w;
+    int cy = cur / w;
+    for (int i = 0; i < 4; i++) {
+      int nx = cx + dx[i];
+      int ny = cy + dy[i];
+      if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
+        continue;
+      uint16_t nb = (uint16_t) (ny * w + nx);
+      if (visited[nb])
+        continue;
+      if (!this->snake_cell_free_(nb, target))
+        continue;
+      visited[nb] = 1;
+      parent[nb] = cur;
+      queue[qt++] = nb;
+    }
+  }
+  return false;
+}
+
+// Port of floodFillWithTail: count free cells reachable from (sx, sy). The
+// snake tail is exempt (it will have moved by the time the head could get
+// anywhere). survivalSteer calls this up to 4 times per step.
+int WeatherStation::snake_flood_fill_(int sx, int sy) {
+  if (this->snake_visited_ == nullptr || this->snake_queue_ == nullptr)
+    return 0;
+  const int w = this->panel_w_;
+  const int h = this->panel_h_;
+  if (sx < 0 || sx >= w || sy < 0 || sy >= h)
+    return 0;
+  const int total = w * h;
+  uint8_t *visited = this->snake_visited_.get();
+  uint16_t *queue = this->snake_queue_.get();
+  std::memset(visited, 0, (size_t) total);
+
+  uint16_t tail = this->snake_body_.empty() ? SNAKE_NO_FOOD : this->snake_body_.back();
+  size_t qh = 0, qt = 0;
+  uint16_t start = (uint16_t) (sy * w + sx);
+  visited[start] = 1;
+  queue[qt++] = start;
+  int count = 0;
+  while (qh < qt) {
+    uint16_t cur = queue[qh++];
+    count++;
+    int cx = cur % w;
+    int cy = cur / w;
+    for (int i = 0; i < 4; i++) {
+      static const int8_t DX[4] = {1, -1, 0, 0};
+      static const int8_t DY[4] = {0, 0, 1, -1};
+      int nx = cx + DX[i];
+      int ny = cy + DY[i];
+      if (nx < 0 || nx >= w || ny < 0 || ny >= h)
+        continue;
+      uint16_t nb = (uint16_t) (ny * w + nx);
+      if (visited[nb])
+        continue;
+      if (!this->snake_cell_free_(nb, tail))
+        continue;
+      visited[nb] = 1;
+      queue[qt++] = nb;
+    }
+  }
+  return count;
+}
+
+// Port of survivalSteer: of the movable directions pick the one with the
+// largest reachable free space; ties break toward the food. If nothing is
+// movable, keep the current direction — the step will die and reset.
+void WeatherStation::snake_survival_steer_() {
+  static const int8_t DIRS[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+  const int w = this->panel_w_;
+  uint16_t head = this->snake_body_[0];
+  int hx = head % w;
+  int hy = head / w;
+
+  int best_dx = this->snake_dir_x_;
+  int best_dy = this->snake_dir_y_;
+  int best_space = -1;
+  int best_dist = 0x7FFFFFFF;
+  for (int i = 0; i < 4; i++) {
+    int dx = DIRS[i][0];
+    int dy = DIRS[i][1];
+    if (!this->snake_can_move_(dx, dy))
+      continue;
+    int nx = hx + dx;
+    int ny = hy + dy;
+    int space = this->snake_flood_fill_(nx, ny);
+    int dist = 0;
+    if (this->snake_food_ != SNAKE_NO_FOOD) {
+      int fx = this->snake_food_ % w;
+      int fy = this->snake_food_ / w;
+      dist = std::abs(nx - fx) + std::abs(ny - fy);
+    }
+    if (space > best_space || (space == best_space && dist < best_dist)) {
+      best_space = space;
+      best_dist = dist;
+      best_dx = dx;
+      best_dy = dy;
+    }
+  }
+  this->snake_dir_x_ = (int8_t) best_dx;
+  this->snake_dir_y_ = (int8_t) best_dy;
 }
 
 }  // namespace esphome::weather_station

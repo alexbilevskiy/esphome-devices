@@ -128,6 +128,9 @@ void Screensaver::reset_states_(int w, int h) {
   this->tetris_bag_n_ = 0;
   this->tetris_live_ = false;
   this->tetris_over_ = 0;
+  this->tetris_pt_ = 0;
+  this->tetris_pr_ = 0;
+  this->tetris_rt_ = 0;
   this->tetris_px_ = w - 4;
   this->tetris_py_ = h / 2 - 1;
 }
@@ -232,6 +235,8 @@ void Screensaver::draw_pong_(display::Display &it, int w, int h, bool tick) {
     }
     this->pong_bx_ = nx;
     this->pong_by_ = ny;
+    this->pong_bvx_ = bvx;
+    this->pong_bvy_ = bvy;
   }
   for (int i = 0; i < 3; i++) {
     this->draw_dot_(it, 0, this->pong_p1_ + i);
@@ -315,6 +320,8 @@ void Screensaver::draw_bricks_(display::Display &it, int w, int h, bool tick) {
     }
     this->bricks_bx_ = nx;
     this->bricks_by_ = ny;
+    this->bricks_bvx_ = bvx;
+    this->bricks_bvy_ = bvy;
     uint8_t left = 0;
     for (int y = 0; y < h; y++)
       left |= this->bricks_wall_[y];
@@ -352,11 +359,12 @@ void Screensaver::draw_tetris_(display::Display &it, int w, int h, bool tick) {
   // "line" is a full h-tall column, and the well is the full width of the
   // field. Pieces come from a 7-bag; at spawn a greedy AI scores every
   // rotation x target-row pair with the classic weights (cleared lines,
-  // aggregate depth, holes, bumpiness), and the piece appears already
-  // rotated on its AI-chosen row at the right edge. One step per tick: one
-  // cell leftward until it lands; full columns clear on lock, and a
-  // dirty-tracking display animates the collapse. A spawn with no legal
-  // placement
+  // aggregate depth, holes, bumpiness), and the piece enters on its
+  // AI-chosen row at the right edge in the spawn orientation (when it
+  // fits) and visibly rotates to the AI-chosen orientation. One step per
+  // tick: one rotation step, or one cell leftward until it lands; full
+  // columns clear on lock, and a dirty-tracking display animates the
+  // collapse. A spawn with no legal placement
   // holds the full board for two ticks, then wipes it and starts a new game.
   if (w < 5 || h < 5 || h > 64)
     return;
@@ -384,10 +392,22 @@ void Screensaver::draw_tetris_(display::Display &it, int w, int h, bool tick) {
         spawn_needed = true;
       }
     } else if (this->tetris_live_) {
-      const uint16_t m = TETRIS_SHAPES[this->tetris_pt_][this->tetris_pr_];
-      if (fits(this->tetris_px_ - 1, this->tetris_py_, m))
+      if (this->tetris_pr_ != this->tetris_rt_) {
+        // one rotation step per tick toward the AI-chosen orientation,
+        // the shortest way around; a blocked intermediate orientation is
+        // skipped: the target is AI-validated at this exact position
+        const int8_t fwd = (int8_t) ((this->tetris_rt_ - this->tetris_pr_ + 4) & 3);
+        const uint8_t next =
+            fwd <= 2 ? (uint8_t) ((this->tetris_pr_ + 1) & 3) : (uint8_t) ((this->tetris_pr_ + 3) & 3);
+        if (fits(this->tetris_px_, this->tetris_py_, TETRIS_SHAPES[this->tetris_pt_][next]))
+          this->tetris_pr_ = next;
+        else
+          this->tetris_pr_ = this->tetris_rt_;
+      } else if (fits(this->tetris_px_ - 1, this->tetris_py_,
+                      TETRIS_SHAPES[this->tetris_pt_][this->tetris_pr_])) {
         this->tetris_px_--;
-      else {
+      } else {
+        const uint16_t m = TETRIS_SHAPES[this->tetris_pt_][this->tetris_pr_];
         // landed: merge into the board, clear full columns (the rest slides
         // toward the bottom wall)
         for (uint8_t r = 0; r < 4; r++)
@@ -481,12 +501,16 @@ void Screensaver::draw_tetris_(display::Display &it, int w, int h, bool tick) {
       if (!found) {
         this->tetris_over_ = 2;  // the board is full up to the spawn: hold and wipe
       } else {
-        this->tetris_pr_ = best_r;
-        // spawn directly on the AI-chosen row: it is the only position the
-        // AI validated, so every lock really adds cells and the well fills
-        // up to a reachable game over
         this->tetris_px_ = w - 4;
         this->tetris_py_ = best_y;
+        this->tetris_rt_ = best_r;
+        // enter in the spawn orientation (rotation 0) whenever it fits at
+        // the AI-chosen position, so the AI-chosen rotation happens visibly
+        // on the field before the piece starts falling
+        if (fits(w - 4, best_y, TETRIS_SHAPES[this->tetris_pt_][0]))
+          this->tetris_pr_ = 0;
+        else
+          this->tetris_pr_ = best_r;
         this->tetris_live_ = true;
       }
     }

@@ -9,6 +9,7 @@ esphome:
         - lambda: |-
             id(ws).set_display(id(matrix));
             id(ws).set_screensaver_collisions(id(screensaver_collisions).state);
+            id(ws).set_rain_accumulation(id(rain_accumulation).state);
             lv_obj_invalidate(lv_scr_act());
         - script.execute: update_brightness
 
@@ -875,6 +876,18 @@ switch:
     turn_off_action:
       then:
         - lambda: id(ws).set_screensaver_collisions(false);
+  - platform: template
+    name: "Rain Accumulation"
+    id: rain_accumulation
+    icon: mdi:water
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    turn_on_action:
+      then:
+        - lambda: id(ws).set_rain_accumulation(true);
+    turn_off_action:
+      then:
+        - lambda: id(ws).set_rain_accumulation(false);
 
 select:
   - platform: template
@@ -911,12 +924,27 @@ select:
       - "bouncing balls"
       - "breakout"
       - "pixel bounce"
+      - "snake"
     initial_option: "none"
     restore_value: true
     optimistic: true
     on_value:
       then:
         - lambda: id(ws).set_screensaver_mode(x);
+
+  - platform: template
+    name: "Snake Skill"
+    id: snake_skill
+    options:
+      - "careful"
+      - "normal"
+      - "reckless"
+    initial_option: "normal"
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_snake_skill(x);
 
 number:
   - platform: template
@@ -1007,6 +1035,19 @@ number:
     on_value:
       then:
         - lambda: id(ws).set_screensaver_heal_time(x);
+
+  - platform: template
+    name: "Snake Speed"
+    id: snake_speed
+    min_value: 5.0
+    max_value: 200.0
+    step: 5.0
+    initial_value: 50.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_snake_speed(x);
 
   - platform: template
     name: "Curve Lux 1"

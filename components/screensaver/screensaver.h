@@ -110,7 +110,7 @@ class Screensaver : public Component {
   FixedVector<uint64_t> tetris_board_;  // one h-bit column bitmap per column
   FixedVector<uint64_t> tetris_tmp_;    // AI scratch copy, same layout
   int tetris_px_{0}, tetris_py_{0};  // piece position
-  uint8_t tetris_pt_{0}, tetris_pr_{0};               // piece type / rotation
+  uint8_t tetris_pt_{0}, tetris_pr_{0}, tetris_rt_{0};  // type / rotation / target rotation
   uint8_t tetris_bag_[7] = {0, 1, 2, 3, 4, 5, 6};
   uint8_t tetris_bag_n_{0};  // cards left in the bag, 0 = reshuffle
   bool tetris_live_{false};  // a piece is on the field
