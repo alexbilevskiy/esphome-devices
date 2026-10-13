@@ -5,7 +5,8 @@ esphome:
   on_boot:
     - priority: 500
       then:
-        switch.turn_on: buttons_lock
+        - lambda: 'gpio_set_level(GPIO_NUM_21, 0); gpio_set_direction(GPIO_NUM_21, GPIO_MODE_OUTPUT); gpio_set_level(GPIO_NUM_37, 0); gpio_set_pull_mode(GPIO_NUM_37, GPIO_FLOATING); gpio_set_direction(GPIO_NUM_37, GPIO_MODE_OUTPUT);'
+        - switch.turn_on: buttons_lock
     - priority: 250
       then:
         - script.execute: update_kettle_state
@@ -214,14 +215,9 @@ button:
         - script.execute: autorun
 
 binary_sensor:
-  - platform: gpio
+  - platform: template
     id: water_presence
     name: "water presence"
-    pin:
-      number: GPIO21
-      inverted: true
-      mode:
-        input: true
     on_release:
       - if:
           condition:
@@ -233,15 +229,9 @@ binary_sensor:
             - lambda: 'id(shutdown_reason).publish_state("water: dry");'
             - script.execute: boil_off
 
-  - platform: gpio
+  - platform: template
     id: water_full
     name: "water full"
-    pin:
-      number: GPIO37
-      inverted: true
-      mode:
-        input: true
-        pullup: true
     on_press:
       - if:
           condition:
@@ -453,6 +443,21 @@ sensor:
     name: "Filtered water volume"
     entity_id: sensor.watermeter_filtered_water_usage
     id: water_usage
+
+interval:
+  # gate both water electrodes: grounded between reads (no potential on the
+  # sensor case, no electrolysis current through the water), alive only
+  # during the read window. publish dedup is built into binary_sensor core.
+  - interval: 1s
+    then:
+      # open: GPIO21 high-Z (node charges through 470k to 5V),
+      # GPIO37 high-Z with internal pullup (node charges through 45k to 3.3V)
+      - lambda: 'gpio_set_direction(GPIO_NUM_21, GPIO_MODE_INPUT); gpio_set_pull_mode(GPIO_NUM_37, GPIO_PULLUP_ONLY); gpio_set_direction(GPIO_NUM_37, GPIO_MODE_INPUT);'
+      - delay: 30ms
+      # read: inverted — LOW means water touched the electrode
+      - lambda: 'id(water_presence).publish_state(!gpio_get_level(GPIO_NUM_21)); id(water_full).publish_state(!gpio_get_level(GPIO_NUM_37));'
+      # ground both electrodes until the next read (level first, then direction)
+      - lambda: 'gpio_set_level(GPIO_NUM_21, 0); gpio_set_direction(GPIO_NUM_21, GPIO_MODE_OUTPUT); gpio_set_level(GPIO_NUM_37, 0); gpio_set_pull_mode(GPIO_NUM_37, GPIO_FLOATING); gpio_set_direction(GPIO_NUM_37, GPIO_MODE_OUTPUT);'
 
 text_sensor:
   - platform: template
