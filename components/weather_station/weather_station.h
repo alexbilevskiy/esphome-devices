@@ -191,8 +191,11 @@ class WeatherStation : public Component {
   bool snake_is_safe_move_(int nx, int ny);
   bool snake_can_reach_(uint16_t from, uint16_t to);
   // BFS start -> target; on success returns the first path step in `next`.
-  // Neighbor expansion order is rotated randomly per call so equal-length
-  // routes (e.g. the two rows of a glyph mouth) vary between attempts.
+  // Implemented as a BFS from the food: the first cell that discovers the
+  // head is a head-neighbor on a shortest path. Neighbor expansion order is
+  // rotated by snake_bfs_rot_ (rolled once per food spawn) so equal-length
+  // routes (e.g. the two rows of a glyph mouth) vary between foods while the
+  // approach path keeps one straight angle.
   bool snake_bfs_next_(uint16_t start, uint16_t target, uint16_t &next);
   int snake_flood_fill_(int sx, int sy);
   bool snake_cell_blocked_(int x, int y) const;
@@ -289,12 +292,14 @@ class WeatherStation : public Component {
   int snake_best_{0};
   int snake_deaths_{0};
   float snake_hue_{120.0f};
-  // Search scratch shared by BFS / flood fill (48 KB at 128x64): body
-  // occupancy, per-search visited stamps, BFS parents and the BFS queue.
+  // Search scratch shared by BFS / flood fill (3 KB at 128x64): 1-bit body
+  // occupancy bitmap, 1-bit per-search visited bitmap and a 512-entry ring
+  // queue (a BFS wave on a 128x64 grid is <= 128 cells, two live waves fit
+  // with a 2x margin; overflow fails the search into survival steering). No
+  // BFS parents: the food->head BFS returns the first step directly.
   // Allocated once in setup() and reused in place — no per-step allocations.
   std::unique_ptr<uint8_t[]> snake_occ_{};
   std::unique_ptr<uint8_t[]> snake_visited_{};
-  std::unique_ptr<uint16_t[]> snake_parent_{};
   std::unique_ptr<uint16_t[]> snake_queue_{};
   // Consecutive steps with no path to the food; at SNAKE_STALE_LIMIT the
   // food is relocated (it can be fully walled in by glyphs and the body)
@@ -305,6 +310,11 @@ class WeatherStation : public Component {
   int snake_food_rejects_{0};
   // Probability of skipping the safety check per step (Snake Skill select)
   float snake_mistake_p_{0.05f};
+  // BFS neighbor expansion order rotation (0-3), rolled once per food spawn:
+  // constant for the food's lifetime so the recomputed path keeps the same
+  // L-shape (one straight angle approach), varied across foods so equal-length
+  // ties (glyph pockets) resolve differently
+  uint8_t snake_bfs_rot_{0};
 };
 
 }  // namespace esphome::weather_station

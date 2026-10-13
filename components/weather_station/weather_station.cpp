@@ -64,6 +64,12 @@ static const int SNAKE_STALE_LIMIT = 25;
 // disabled a fully fatal pocket would otherwise livelock forever
 static const int SNAKE_EAT_REJECT_LIMIT = 5;
 
+// Snake BFS ring queue capacity (power of two — indexed with & mask). The
+// queue only holds the live BFS waves: a wave on a 128x64 grid is at most
+// 2 x 64 = 128 cells (two x solutions per row), two live waves <= 256, so
+// 512 leaves a 2x margin. Overflow fails the search -> survival steer.
+static const size_t SNAKE_QUEUE_CAP = 512;
+
 // Vivid colors for screensaver balls
 static const uint8_t BALL_PALETTE[][3] = {
     {255, 64, 64},   {64, 255, 64},   {64, 128, 255}, {255, 224, 64},
@@ -86,11 +92,11 @@ static float rand_float() {
   return (float) std::rand() / ((float) RAND_MAX + 1.0f);
 }
 
-static bool test_destroyed_bit(const uint8_t *bits, int idx) {
+static bool test_bit(const uint8_t *bits, int idx) {
   return (bits[idx >> 3] >> (idx & 7)) & 1;
 }
 
-static void set_destroyed_bit(uint8_t *bits, int idx, bool value) {
+static void set_bit(uint8_t *bits, int idx, bool value) {
   if (value)
     bits[idx >> 3] |= (uint8_t) (1u << (idx & 7));
   else
@@ -349,15 +355,15 @@ void WeatherStation::setup() {
   std::memset(this->destroyed_bits_.get(), 0, (total_cells + 7) / 8);
   this->water_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_(total_cells));
   this->water_next_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_(total_cells));
-  // Snake search scratch (48 KB at 128x64): only when the packed cell
-  // position fits uint16_t and never collides with the SNAKE_NO_FOOD
-  // sentinel (y * panel_w + x < 0xFFFF)
+  // Snake search scratch (3 KB at 128x64): 1-bit occupancy bitmap, 1-bit
+  // per-search visited bitmap and a 512-entry BFS ring queue. Only when the
+  // packed cell position fits uint16_t and never collides with the
+  // SNAKE_NO_FOOD sentinel (y * panel_w + x < 0xFFFF)
   if (total_cells < 0xFFFF) {
-    this->snake_occ_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_(total_cells));
-    this->snake_visited_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_(total_cells));
-    this->snake_parent_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big_(total_cells * sizeof(uint16_t)));
-    this->snake_queue_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big_(total_cells * sizeof(uint16_t)));
-    std::memset(this->snake_occ_.get(), 0, total_cells);
+    this->snake_occ_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_((total_cells + 7) / 8));
+    this->snake_visited_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_((total_cells + 7) / 8));
+    this->snake_queue_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big_(SNAKE_QUEUE_CAP * sizeof(uint16_t)));
+    std::memset(this->snake_occ_.get(), 0, (total_cells + 7) / 8);
   }
   this->last_render_ms_ = millis() - 20;  // first render tick fires immediately
 }
@@ -452,13 +458,13 @@ void WeatherStation::render_() {
     for (const auto &p : this->pixels_) {
       if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
         continue;
-      set_destroyed_bit(seen, (int) ((size_t) p.y * (size_t) this->panel_w_ + p.x), true);
+      set_bit(seen, (int) ((size_t) p.y * (size_t) this->panel_w_ + p.x), true);
     }
     for (const auto &p : this->prev_pixels_) {
       if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
         continue;
       size_t idx = (size_t) p.y * (size_t) this->panel_w_ + p.x;
-      if (test_destroyed_bit(seen, (int) idx))
+      if (test_bit(seen, (int) idx))
         continue;  // still alive this frame — overwritten in place below
       // Truly gone: restore the background snapshot word
       this->draw_pixel_raw_(p.x, p.y, this->bg_[idx]);
@@ -466,7 +472,7 @@ void WeatherStation::render_() {
     for (const auto &p : this->pixels_) {
       if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
         continue;
-      set_destroyed_bit(seen, (int) ((size_t) p.y * (size_t) this->panel_w_ + p.x), false);
+      set_bit(seen, (int) ((size_t) p.y * (size_t) this->panel_w_ + p.x), false);
     }
   }
 
@@ -1227,9 +1233,9 @@ void WeatherStation::destroy_area_(int x1, int y1, int x2, int y2) {
       size_t idx = (size_t) y * this->panel_w_ + x;
       if (this->bg_[idx] == 0)
         continue;  // background or already destroyed — nothing to destroy
-      if (test_destroyed_bit(this->destroyed_bits_.get(), (int) idx))
+      if (test_bit(this->destroyed_bits_.get(), (int) idx))
         continue;  // already destroyed
-      set_destroyed_bit(this->destroyed_bits_.get(), (int) idx, true);
+      set_bit(this->destroyed_bits_.get(), (int) idx, true);
       this->bg_[idx] = 0;
       // Turn the panel pixel off immediately (the flush only carries the hole
       // on the next LVGL render, up to ~1 s later)
@@ -1258,7 +1264,7 @@ void WeatherStation::heal_destroyed_(uint32_t now) {
   for (size_t i = 0; i < this->destroyed_list_.size(); i++) {
     HealRecord &r = this->destroyed_list_[i];
     if ((uint16_t) (now_ticks - r.born) >= this->heal_ticks_) {
-      set_destroyed_bit(this->destroyed_bits_.get(), r.pos, false);
+      set_bit(this->destroyed_bits_.get(), r.pos, false);
     } else {
       this->destroyed_list_[out++] = r;
     }
@@ -1275,7 +1281,7 @@ void WeatherStation::apply_destroyed_(uint16_t *buf_data, size_t stride_px) {
     return;
   const int total = this->panel_w_ * this->panel_h_;
   for (int idx = 0; idx < total; idx++) {
-    if (!test_destroyed_bit(this->destroyed_bits_.get(), idx))
+    if (!test_bit(this->destroyed_bits_.get(), idx))
       continue;
     this->bg_[(size_t) idx] = 0;
     if (buf_data != nullptr)
@@ -1356,7 +1362,7 @@ bool WeatherStation::snake_cell_blocked_(int x, int y) const {
   if (x < 0 || x >= this->panel_w_ || y < 0 || y >= this->panel_h_)
     return true;  // panel border is a wall
   size_t idx = (size_t) y * this->panel_w_ + x;
-  if (this->snake_occ_ != nullptr && this->snake_occ_[idx])
+  if (this->snake_occ_ != nullptr && test_bit(this->snake_occ_.get(), (int) idx))
     return true;  // snake body
   return this->bg_valid_ && this->bg_[idx] != 0;  // live widget pixel
 }
@@ -1366,7 +1372,7 @@ bool WeatherStation::snake_cell_blocked_(int x, int y) const {
 bool WeatherStation::snake_cell_free_(uint16_t idx, uint16_t exempt) const {
   if (idx == exempt)
     return true;
-  if (this->snake_occ_ != nullptr && this->snake_occ_[idx])
+  if (this->snake_occ_ != nullptr && test_bit(this->snake_occ_.get(), (int) idx))
     return false;
   return !(this->bg_valid_ && this->bg_[idx] != 0);
 }
@@ -1451,14 +1457,14 @@ bool WeatherStation::snake_step_once_() {
 
   uint16_t nh = (uint16_t) (ny * w + nx);
   this->snake_body_.insert(this->snake_body_.begin(), nh);
-  this->snake_occ_[nh] = 1;
+  set_bit(this->snake_occ_.get(), (int) nh, true);
   if (nh == this->snake_food_) {
     this->snake_score_++;
     this->snake_spawn_food_();
   } else {
     uint16_t tail = this->snake_body_.back();
     this->snake_body_.pop_back();
-    this->snake_occ_[tail] = 0;
+    set_bit(this->snake_occ_.get(), (int) tail, false);
   }
   this->snake_hue_ = std::fmod(this->snake_hue_ + 7.0f, 360.0f);
   return true;
@@ -1483,7 +1489,7 @@ void WeatherStation::snake_reset_() {
   this->snake_body_.clear();
   if (this->snake_occ_ == nullptr)
     return;
-  std::memset(this->snake_occ_.get(), 0, (size_t) total);
+  std::memset(this->snake_occ_.get(), 0, ((size_t) total + 7) / 8);
 
   // Spawn the head at a free cell: rejection sampling first, then a linear
   // scan as the fallback (board nearly full)
@@ -1506,7 +1512,7 @@ void WeatherStation::snake_reset_() {
   if (head == SNAKE_NO_FOOD)
     return;  // panel fully covered — retry on later ticks
   this->snake_body_.push_back(head);
-  this->snake_occ_[head] = 1;
+  set_bit(this->snake_occ_.get(), (int) head, true);
   this->snake_spawn_food_();
 }
 
@@ -1519,6 +1525,8 @@ void WeatherStation::snake_spawn_food_() {
       this->snake_food_ = idx;
       this->snake_food_stale_ = 0;
       this->snake_food_rejects_ = 0;
+      // New food — new BFS tie-break rotation (see snake_bfs_next_)
+      this->snake_bfs_rot_ = (uint8_t) rand_int(0, 3);
       return;
     }
   }
@@ -1606,7 +1614,7 @@ bool WeatherStation::snake_is_safe_move_(int nx, int ny) {
 
   bool eating = (nh == this->snake_food_);
   // The old tail cell is vacated by the simulated move — treat it as free
-  this->snake_occ_[tail] = 0;
+  set_bit(this->snake_occ_.get(), (int) tail, false);
   uint16_t target;
   if (eating) {
     // Food eaten: the tail stays, the simulated tail is the old tail
@@ -1616,11 +1624,11 @@ bool WeatherStation::snake_is_safe_move_(int nx, int ny) {
     target = this->snake_body_[n - 2];
   } else {
     // A 1-length snake cannot trap itself
-    this->snake_occ_[tail] = 1;
+    set_bit(this->snake_occ_.get(), (int) tail, true);
     return true;
   }
   bool ok = this->snake_can_reach_(nh, target);
-  this->snake_occ_[tail] = 1;  // restore
+  set_bit(this->snake_occ_.get(), (int) tail, true);  // restore
   return ok;
 }
 
@@ -1635,13 +1643,18 @@ bool WeatherStation::snake_can_reach_(uint16_t from, uint16_t to) {
   const int total = w * this->panel_h_;
   uint8_t *visited = this->snake_visited_.get();
   uint16_t *queue = this->snake_queue_.get();
-  std::memset(visited, 0, (size_t) total);
+  std::memset(visited, 0, ((size_t) total + 7) / 8);
 
+  // Ring queue: only the live BFS waves are held (two waves are <= 2 x
+  // 2 x min(w, h) cells at most); on overflow fail the search — the caller
+  // treats it as unreachable and falls back to survival steering
   size_t qh = 0, qt = 0;
-  visited[from] = 1;
-  queue[qt++] = from;
-  while (qh < qt) {
-    uint16_t cur = queue[qh++];
+  set_bit(visited, (int) from, true);
+  queue[qt & (SNAKE_QUEUE_CAP - 1)] = from;
+  qt++;
+  while (qh != qt) {
+    uint16_t cur = queue[qh & (SNAKE_QUEUE_CAP - 1)];
+    qh++;
     if (cur == to)
       return true;
     int cx = cur % w;
@@ -1654,58 +1667,60 @@ bool WeatherStation::snake_can_reach_(uint16_t from, uint16_t to) {
       if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
         continue;
       uint16_t nb = (uint16_t) (ny * w + nx);
-      if (visited[nb])
+      if (test_bit(visited, (int) nb))
         continue;
       if (!this->snake_cell_free_(nb, to))
         continue;
-      visited[nb] = 1;
-      queue[qt++] = nb;
+      set_bit(visited, (int) nb, true);
+      if (qt - qh >= SNAKE_QUEUE_CAP)
+        return false;  // ring full — treat as unreachable
+      queue[qt & (SNAKE_QUEUE_CAP - 1)] = nb;
+      qt++;
     }
   }
   return false;
 }
 
-// Port of bfs: BFS from start to target storing parents, then reconstruct
-// only the first step of the path (path[1]) — the next cell to move to.
-// The target is exempt from the blocked check (Go: delete(blocked, target)).
-// The neighbor expansion order is rotated randomly per call: equal-length
-// routes (e.g. the two rows of a glyph "С" mouth) would otherwise be resolved
-// identically every time.
+// Port of bfs (reversed): BFS runs FROM the food and the first cell that
+// discovers the head is a head-neighbor on a shortest path — returned as the
+// first step of the path. No parent array needed. The head is occupied, so
+// it is passed as the exempt cell (the Go original exempted the target; the
+// direction of traversal is an implementation detail of the same shortest
+// path search). The neighbor expansion order is rotated by snake_bfs_rot_,
+// rolled once per food spawn: constant for the food's lifetime, so the
+// recomputed path keeps the same L-shape and the snake approaches one
+// straight angle (the Go original's fixed order does the same), while
+// different foods resolve equal-length routes (e.g. the two rows of a glyph
+// "С" mouth) differently.
 bool WeatherStation::snake_bfs_next_(uint16_t start, uint16_t target, uint16_t &next) {
   if (start == target)
     return false;
-  if (this->snake_visited_ == nullptr || this->snake_queue_ == nullptr ||
-      this->snake_parent_ == nullptr)
+  if (this->snake_visited_ == nullptr || this->snake_queue_ == nullptr)
     return false;
   const int w = this->panel_w_;
   const int total = w * this->panel_h_;
   uint8_t *visited = this->snake_visited_.get();
-  uint16_t *parent = this->snake_parent_.get();
   uint16_t *queue = this->snake_queue_.get();
-  std::memset(visited, 0, (size_t) total);
+  std::memset(visited, 0, ((size_t) total + 7) / 8);
 
   static const int8_t DX[4] = {1, -1, 0, 0};
   static const int8_t DY[4] = {0, 0, 1, -1};
   int8_t dx[4], dy[4];
-  const int rot = rand_int(0, 3);
+  const int rot = this->snake_bfs_rot_;
   for (int i = 0; i < 4; i++) {
     dx[i] = DX[(i + rot) & 3];
     dy[i] = DY[(i + rot) & 3];
   }
 
+  // Ring queue as in snake_can_reach_: live waves only, overflow = no path
+  // (the stale counter then relocates the food / survival steering kicks in)
   size_t qh = 0, qt = 0;
-  visited[start] = 1;
-  parent[start] = SNAKE_NO_FOOD;
-  queue[qt++] = start;
-  while (qh < qt) {
-    uint16_t cur = queue[qh++];
-    if (cur == target) {
-      // Walk the parent chain back to the cell whose parent is the start
-      uint16_t c = target;
-      while (parent[c] != start) c = parent[c];
-      next = c;
-      return true;
-    }
+  set_bit(visited, (int) target, true);
+  queue[qt & (SNAKE_QUEUE_CAP - 1)] = target;
+  qt++;
+  while (qh != qt) {
+    uint16_t cur = queue[qh & (SNAKE_QUEUE_CAP - 1)];
+    qh++;
     int cx = cur % w;
     int cy = cur / w;
     for (int i = 0; i < 4; i++) {
@@ -1714,13 +1729,21 @@ bool WeatherStation::snake_bfs_next_(uint16_t start, uint16_t target, uint16_t &
       if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
         continue;
       uint16_t nb = (uint16_t) (ny * w + nx);
-      if (visited[nb])
+      if (nb == start) {
+        // `cur` is adjacent to the head and on a shortest path — it IS the
+        // first step (steer computes the direction from start to `next`)
+        next = cur;
+        return true;
+      }
+      if (test_bit(visited, (int) nb))
         continue;
-      if (!this->snake_cell_free_(nb, target))
+      if (!this->snake_cell_free_(nb, start))
         continue;
-      visited[nb] = 1;
-      parent[nb] = cur;
-      queue[qt++] = nb;
+      set_bit(visited, (int) nb, true);
+      if (qt - qh >= SNAKE_QUEUE_CAP)
+        return false;  // ring full — treat as unreachable
+      queue[qt & (SNAKE_QUEUE_CAP - 1)] = nb;
+      qt++;
     }
   }
   return false;
@@ -1739,16 +1762,20 @@ int WeatherStation::snake_flood_fill_(int sx, int sy) {
   const int total = w * h;
   uint8_t *visited = this->snake_visited_.get();
   uint16_t *queue = this->snake_queue_.get();
-  std::memset(visited, 0, (size_t) total);
+  std::memset(visited, 0, ((size_t) total + 7) / 8);
 
   uint16_t tail = this->snake_body_.empty() ? SNAKE_NO_FOOD : this->snake_body_.back();
+  // Ring queue as in snake_can_reach_: live waves only; on overflow stop
+  // enqueuing — the count comes out lower (conservative for steering)
   size_t qh = 0, qt = 0;
   uint16_t start = (uint16_t) (sy * w + sx);
-  visited[start] = 1;
-  queue[qt++] = start;
+  set_bit(visited, (int) start, true);
+  queue[qt & (SNAKE_QUEUE_CAP - 1)] = start;
+  qt++;
   int count = 0;
-  while (qh < qt) {
-    uint16_t cur = queue[qh++];
+  while (qh != qt) {
+    uint16_t cur = queue[qh & (SNAKE_QUEUE_CAP - 1)];
+    qh++;
     count++;
     int cx = cur % w;
     int cy = cur / w;
@@ -1760,12 +1787,15 @@ int WeatherStation::snake_flood_fill_(int sx, int sy) {
       if (nx < 0 || nx >= w || ny < 0 || ny >= h)
         continue;
       uint16_t nb = (uint16_t) (ny * w + nx);
-      if (visited[nb])
+      if (test_bit(visited, (int) nb))
         continue;
       if (!this->snake_cell_free_(nb, tail))
         continue;
-      visited[nb] = 1;
-      queue[qt++] = nb;
+      set_bit(visited, (int) nb, true);
+      if (qt - qh >= SNAKE_QUEUE_CAP)
+        break;  // ring full — stop enqueuing this wave, count stays conservative
+      queue[qt & (SNAKE_QUEUE_CAP - 1)] = nb;
+      qt++;
     }
   }
   return count;
