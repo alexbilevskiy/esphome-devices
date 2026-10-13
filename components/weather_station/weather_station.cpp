@@ -140,46 +140,6 @@ int64_t WeatherStation::parse_iso_datetime_(const std::string &iso) {
   return epoch;
 }
 
-void WeatherStation::angle_to_border_(float angle, int &x, int &y) {
-  float cx = (this->panel_w_ - 1) / 2.0f;
-  float cy = (this->panel_h_ - 1) / 2.0f;
-  float hw = cx;
-  float hh = cy;
-  float rad = (angle + 180.0f) * M_PI / 180.0f;
-  float dx = std::cos(rad);
-  float dy = std::sin(rad);
-
-  if (std::abs(dx) < 1e-9f) {
-    x = (int) std::round(cx);
-    y = (int) std::round(dy > 0 ? cy + hh : cy - hh);
-  } else if (std::abs(dy) < 1e-9f) {
-    x = (int) std::round(dx > 0 ? cx + hw : cx - hw);
-    y = (int) std::round(cy);
-  } else {
-    float t = std::min(hw / std::abs(dx), hh / std::abs(dy));
-    x = (int) std::round(cx + dx * t);
-    y = (int) std::round(cy + dy * t);
-  }
-}
-
-void WeatherStation::border_neighbors_(int x, int y, int out[][2], int &count) {
-  count = 0;
-  int candidates[4][2] = {{x - 1, y}, {x + 1, y}, {x, y - 1}, {x, y + 1}};
-  for (int i = 0; i < 4; i++) {
-    int nx = candidates[i][0];
-    int ny = candidates[i][1];
-    if (nx < 0 || nx >= this->panel_w_ || ny < 0 || ny >= this->panel_h_)
-      continue;
-    if (nx == 0 || nx == this->panel_w_ - 1 || ny == 0 || ny == this->panel_h_ - 1) {
-      if (count < 2) {
-        out[count][0] = nx;
-        out[count][1] = ny;
-        count++;
-      }
-    }
-  }
-}
-
 void WeatherStation::sky_position_(int64_t rise, int64_t set, int64_t now, int &x, int &y, bool &visible) {
   // rise and set are "next" events from HA (may be on different days)
   // Normalize to find the current up/down cycle
@@ -309,99 +269,6 @@ void WeatherStation::sky_neighbors_(int x, int y, int out[][2], int &count) {
         out[count][0] = nx;
         out[count][1] = ny;
         count++;
-      }
-    }
-  }
-}
-
-void WeatherStation::update_sky_border_() {
-  // Previous border-perimeter arc model (preserved, not called)
-  // Sun
-  if (!this->sun_rising_.empty() && !this->sun_setting_.empty()) {
-    int64_t sr = this->parse_iso_datetime_(this->sun_rising_);
-    int64_t ss = this->parse_iso_datetime_(this->sun_setting_);
-    int64_t now = (int64_t) ::time(nullptr);
-
-    if (sr > 0 && ss > 0 && now > 0) {
-      int64_t day_len;
-      if (sr > ss) {
-        day_len = ss - sr + 86400;
-      } else {
-        day_len = ss - sr;
-      }
-
-      float day_angle_span = (float) day_len / 86400.0f * 360.0f;
-
-      int64_t last_sr = (sr < now) ? sr : sr - 86400;
-      float sun_angle = (float) (now - last_sr) / 86400.0f * 360.0f;
-
-      // Sunrise/sunset marks
-      for (float mark_angle : {0.0f, day_angle_span}) {
-        for (float offset : {-0.5f, 0.5f}) {
-          int mx, my;
-          this->angle_to_border_(mark_angle + offset, mx, my);
-          if (mx >= 0 && mx < this->panel_w_ && my >= 0 && my < this->panel_h_) {
-            this->pixels_.push_back({(int16_t) mx, (int16_t) my, 200, 60, 0});
-          }
-        }
-      }
-
-      // Sun body
-      int sx, sy;
-      this->angle_to_border_(sun_angle, sx, sy);
-      if (sx >= 0 && sx < this->panel_w_ && sy >= 0 && sy < this->panel_h_) {
-        this->pixels_.push_back({(int16_t) sx, (int16_t) sy, 255, 220, 0});
-      }
-      int neighbors[2][2];
-      int ncount;
-      this->border_neighbors_(sx, sy, neighbors, ncount);
-      for (int i = 0; i < ncount; i++) {
-        this->pixels_.push_back({(int16_t) neighbors[i][0], (int16_t) neighbors[i][1], 255, 220, 0});
-      }
-    }
-  }
-
-  // Moon
-  if (!this->moon_rising_.empty() && !this->moon_setting_.empty()) {
-    int64_t mr = this->parse_iso_datetime_(this->moon_rising_);
-    int64_t ms = this->parse_iso_datetime_(this->moon_setting_);
-    int64_t now = (int64_t) ::time(nullptr);
-
-    if (mr > 0 && ms > 0 && now > 0) {
-      int64_t up_len;
-      if (mr > ms) {
-        up_len = ms - mr + 86400;
-      } else {
-        up_len = ms - mr;
-      }
-
-      float up_angle_span = (float) up_len / 86400.0f * 360.0f;
-
-      int64_t last_mr = (mr < now) ? mr : mr - 86400;
-      float moon_angle = (float) (now - last_mr) / 86400.0f * 360.0f;
-
-      // Moonrise/moonset marks
-      for (float mark_angle : {0.0f, up_angle_span}) {
-        for (float offset : {-0.5f, 0.5f}) {
-          int mx, my;
-          this->angle_to_border_(mark_angle + offset, mx, my);
-          if (mx >= 0 && mx < this->panel_w_ && my >= 0 && my < this->panel_h_) {
-            this->pixels_.push_back({(int16_t) mx, (int16_t) my, 130, 130, 160});
-          }
-        }
-      }
-
-      // Moon body
-      int mx, my;
-      this->angle_to_border_(moon_angle, mx, my);
-      if (mx >= 0 && mx < this->panel_w_ && my >= 0 && my < this->panel_h_) {
-        this->pixels_.push_back({(int16_t) mx, (int16_t) my, 180, 200, 255});
-      }
-      int neighbors[2][2];
-      int ncount;
-      this->border_neighbors_(mx, my, neighbors, ncount);
-      for (int i = 0; i < ncount; i++) {
-        this->pixels_.push_back({(int16_t) neighbors[i][0], (int16_t) neighbors[i][1], 180, 200, 255});
       }
     }
   }
@@ -617,19 +484,8 @@ void WeatherStation::render_() {
 }
 
 void WeatherStation::loop() {
-  if (this->display_ == nullptr || this->bg_ == nullptr) {
-    // Legacy mode (no display attached, e.g. the YAML-canvas config): keep
-    // updating pixels_ every loop so get_pixels() stays live.
-    this->pixels_.clear();
-    uint32_t now = millis();
-    if (this->sky_pixels_.empty() || (uint32_t) (now - this->last_sky_ms_) >= 1000) {
-      this->last_sky_ms_ = now;
-      this->refresh_sky_cache_();
-    }
-    this->pixels_.insert(this->pixels_.end(), this->sky_pixels_.begin(), this->sky_pixels_.end());
-    this->update_particles_();
+  if (this->display_ == nullptr)
     return;
-  }
   uint32_t now = millis();
   uint32_t delta = now - this->last_render_ms_;
   if (delta < 20)

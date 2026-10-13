@@ -127,10 +127,6 @@ class WeatherStation : public Component {
   // Paced render tick rate (EMA), ~50 when running at the 20ms cadence.
   float get_render_fps() const { return this->render_fps_ema_; }
 
-  // Legacy pixel source for the YAML-canvas rendering approach (used by the
-  // esp32-hub75.yaml config). Not used by the direct-to-framebuffer path.
-  const std::vector<Pixel> &get_pixels() const { return this->pixels_; }
-
   float get_setup_priority() const override { return setup_priority::AFTER_CONNECTION; }
 
  protected:
@@ -143,12 +139,9 @@ class WeatherStation : public Component {
   // Quadratic wind drift ratio (0..1 px sideways per px fallen), shared by
   // the particle landing scan and the water CA
   float wind_horizontal_ratio_() const;
-  void update_sky_border_();
   void sky_position_(int64_t rise, int64_t set, int64_t now, int &x, int &y, bool &visible);
   void sky_neighbors_(int x, int y, int out[][2], int &count);
   void get_color_for_precip_(const char *type, uint8_t &r, uint8_t &g, uint8_t &b);
-  void angle_to_border_(float angle, int &x, int &y);
-  void border_neighbors_(int x, int y, int out[][2], int &count);
   int64_t parse_iso_datetime_(const std::string &iso);
 
   void update_balls_();

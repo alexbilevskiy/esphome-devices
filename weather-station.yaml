@@ -33,11 +33,11 @@ external_components:
   #     path: components
   #   components: [lvgl_screenshot]
 
-psram:
-  mode: octal
-  speed: 80MHz
+# psram:
+#   mode: octal
+#   speed: 80MHz
 
-runtime_stats:
+# runtime_stats:
 debug:
 
 udp:
@@ -49,12 +49,12 @@ packet_transport:
     - name: esp32-c3-01
 
 logger:
-  level: DEBUG
+  level: WARN
   # initial_level: DEBUG
   logs:
     esp-idf: ERROR
     light: ERROR
-    runtime_stats: INFO
+    # runtime_stats: INFO
 
 api:
 ota:
@@ -1252,8 +1252,8 @@ sensor:
       name: "Heap Min Free"
     fragmentation:
       name: "Heap Fragmentation"
-    psram:
-      name: "Free PSRAM"
+    # psram:
+    #   name: "Free PSRAM"
   - platform: packet_transport
     provider: esp32-c3-01
     name: "BH1750 Illuminance"
