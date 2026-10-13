@@ -33,11 +33,12 @@ external_components:
   #     path: components
   #   components: [lvgl_screenshot]
 
-# psram:
-#   mode: octal
-#   speed: 80MHz
+psram:
+  mode: octal
+  speed: 80MHz
 
 runtime_stats:
+debug:
 
 udp:
 
@@ -1242,6 +1243,17 @@ text:
     restore_value: false
 
 sensor:
+  - platform: debug
+    free:
+      name: "Heap Free"
+    block:
+      name: "Heap Max Block"
+    min_free:
+      name: "Heap Min Free"
+    fragmentation:
+      name: "Heap Fragmentation"
+    psram:
+      name: "Free PSRAM"
   - platform: packet_transport
     provider: esp32-c3-01
     name: "BH1750 Illuminance"
@@ -1307,6 +1319,9 @@ sensor:
     entity_id: sensor.forecast_temp_2
 
 text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
   - platform: homeassistant
     id: current_icon
     entity_id: sensor.fact_icon

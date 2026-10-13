@@ -5,7 +5,28 @@
 #include <cmath>
 #include <ctime>
 
+#ifdef USE_ESP32
+#include <esp_heap_caps.h>
+#endif
+
 namespace esphome::weather_station {
+
+// Large scratch buffers (background snapshot, water CA, snake search, the
+// frame-liveness bitmap) prefer PSRAM when it is available: the internal heap
+// on this device is nearly exhausted by the LVGL draw buffer + HUB75 DMA
+// framebuffer + WiFi stacks, and every new internal allocation tips it over
+// (operator new threw std::bad_alloc three times while adding the
+// frame-liveness bitmap — which aborts under -fno-exceptions). These buffers
+// are touched at most a few thousand times per second; PSRAM bandwidth is
+// plenty. Falls back to the default heap (internal) when there is no PSRAM.
+static void *alloc_big_(size_t bytes) {
+#ifdef USE_ESP32
+  void *p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (p != nullptr)
+    return p;
+#endif
+  return malloc(bytes);
+}
 
 static const char *const TAG = "weather_station";
 
@@ -448,20 +469,27 @@ void WeatherStation::setup() {
   this->pixels_.reserve(256);
   this->prev_pixels_.reserve(256);
   this->sky_pixels_.reserve(16);
-  this->bg_ = std::make_unique<uint16_t[]>((size_t) this->panel_w_ * (size_t) this->panel_h_);
-  this->destroyed_bits_ = std::make_unique<uint8_t[]>(((size_t) this->panel_w_ * this->panel_h_ + 7) / 8);
-  std::memset(this->destroyed_bits_.get(), 0, ((size_t) this->panel_w_ * this->panel_h_ + 7) / 8);
-  this->water_ = std::make_unique<uint8_t[]>((size_t) this->panel_w_ * (size_t) this->panel_h_);
-  this->water_next_ = std::make_unique<uint8_t[]>((size_t) this->panel_w_ * (size_t) this->panel_h_);
+  const size_t total_cells = (size_t) this->panel_w_ * (size_t) this->panel_h_;
+  this->bg_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big_(total_cells * sizeof(uint16_t)));
+  // Overlay per-frame liveness: packed 1 bit per panel cell (~1 KB). The
+  // erase pass only needs "alive in the current frame", not a generation.
+  // (Unpacked variants cost 8-16 KB and tipped the internal heap over at
+  // setup: operator new threw std::bad_alloc, which aborts under
+  // -fno-exceptions.)
+  this->frame_seen_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_((total_cells + 7) / 8));
+  std::memset(this->frame_seen_.get(), 0, (total_cells + 7) / 8);
+  this->destroyed_bits_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_((total_cells + 7) / 8));
+  std::memset(this->destroyed_bits_.get(), 0, (total_cells + 7) / 8);
+  this->water_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_(total_cells));
+  this->water_next_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_(total_cells));
   // Snake search scratch (48 KB at 128x64): only when the packed cell
   // position fits uint16_t and never collides with the SNAKE_NO_FOOD
   // sentinel (y * panel_w + x < 0xFFFF)
-  const size_t total_cells = (size_t) this->panel_w_ * (size_t) this->panel_h_;
   if (total_cells < 0xFFFF) {
-    this->snake_occ_ = std::make_unique<uint8_t[]>(total_cells);
-    this->snake_visited_ = std::make_unique<uint8_t[]>(total_cells);
-    this->snake_parent_ = std::make_unique<uint16_t[]>(total_cells);
-    this->snake_queue_ = std::make_unique<uint16_t[]>(total_cells);
+    this->snake_occ_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_(total_cells));
+    this->snake_visited_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big_(total_cells));
+    this->snake_parent_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big_(total_cells * sizeof(uint16_t)));
+    this->snake_queue_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big_(total_cells * sizeof(uint16_t)));
     std::memset(this->snake_occ_.get(), 0, total_cells);
   }
   this->last_render_ms_ = millis() - 20;  // first render tick fires immediately
@@ -531,18 +559,7 @@ void WeatherStation::render_() {
     this->refresh_sky_cache_();
   }
 
-  // Erase the previous frame by restoring background snapshot words. This is
-  // exact: the snapshot is copied byte-for-byte from the LVGL draw buffer after
-  // each real render, so particles crossing glyphs restore the glyph pixels.
-  if (this->bg_valid_) {
-    for (const auto &p : this->prev_pixels_) {
-      if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
-        continue;
-      this->draw_pixel_raw_(p.x, p.y, this->bg_[(size_t) p.y * this->panel_w_ + p.x]);
-    }
-  }
-
-  // Compute the new frame
+  // Compute the new frame first
   this->pixels_.clear();
   this->pixels_.insert(this->pixels_.end(), this->sky_pixels_.begin(), this->sky_pixels_.end());
   this->update_water_(this->wind_horizontal_ratio_());
@@ -550,7 +567,47 @@ void WeatherStation::render_() {
   this->update_balls_();
   this->update_snake_();
 
-  // Draw the new frame
+  // Draw-before-erase with same-tick liveness skip. The HUB75 framebuffer is
+  // scanned by DMA continuously; the previous erase-then-draw order left a
+  // 0-1 scan-frame window where a pixel was off (it is erased, and only
+  // redrawn moments later in the same tick) — the scanning DMA picks that up
+  // as per-frame flicker of the whole overlay at the 20ms cadence. Now:
+  //  - a pixel present in both frames is never erased, only overwritten in
+  //    place (off window: zero);
+  //  - only pixels that truly vanished are erased (restored from the
+  //    background snapshot).
+  // Liveness is a packed bit per cell (same storage as the breakout
+  // destruction bitmap): set for every cell of the new frame, checked for
+  // every cell of the previous frame, cleared again afterwards — the same
+  // cell list marks and clears, so the bitmap is all-zero at every tick start.
+  if (this->bg_valid_ && this->frame_seen_ != nullptr) {
+    uint8_t *seen = this->frame_seen_.get();
+    for (const auto &p : this->pixels_) {
+      if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
+        continue;
+      set_destroyed_bit(seen, (int) ((size_t) p.y * (size_t) this->panel_w_ + p.x), true);
+    }
+    for (const auto &p : this->prev_pixels_) {
+      if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
+        continue;
+      size_t idx = (size_t) p.y * (size_t) this->panel_w_ + p.x;
+      if (test_destroyed_bit(seen, (int) idx))
+        continue;  // still alive this frame — overwritten in place below
+      // Truly gone: restore the background snapshot word
+      this->draw_pixel_raw_(p.x, p.y, this->bg_[idx]);
+    }
+    for (const auto &p : this->pixels_) {
+      if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
+        continue;
+      set_destroyed_bit(seen, (int) ((size_t) p.y * (size_t) this->panel_w_ + p.x), false);
+    }
+  }
+
+  // Draw the new frame: every current pixel is written unconditionally. For
+  // pixels present in both frames this is an in-place overwrite, for fresh
+  // pixels a plain draw. Drawn AFTER the erase pass so a vanished pixel's
+  // restore never races a fresh pixel landing on the same cell in one tick
+  // (the fresh color wins).
   for (const auto &p : this->pixels_) {
     this->draw_pixel_raw_(p.x, p.y, rgb888_to_rgb565(p.r, p.g, p.b));
   }

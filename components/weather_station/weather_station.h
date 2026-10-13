@@ -227,6 +227,15 @@ class WeatherStation : public Component {
   std::vector<Pixel> pixels_{};
   std::vector<Pixel> prev_pixels_{};
   std::vector<Pixel> sky_pixels_{};
+  // Draw-before-erase scratch: packed 1 bit per panel cell (~1 KB) marking
+  // which cells hold an overlay pixel in the CURRENT frame, so a pixel
+  // present in both frames is overwritten in place instead of being erased
+  // and redrawn — the erase/draw gap is what the continuously-scanning DMA
+  // picks up as per-frame flicker. Bits are set before the erase pass and
+  // cleared after it (same cell list), so the bitmap is all-zero at every
+  // tick start. Allocated via alloc_big_() (PSRAM-first) together with the
+  // other big scratch buffers — the internal heap is too tight.
+  std::unique_ptr<uint8_t[]> frame_seen_{};
   uint32_t last_render_ms_{0};
   uint32_t last_sky_ms_{0};
   float render_fps_ema_{0.0f};
