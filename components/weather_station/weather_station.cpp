@@ -64,11 +64,26 @@ static const int SNAKE_STALE_LIMIT = 25;
 // disabled a fully fatal pocket would otherwise livelock forever
 static const int SNAKE_EAT_REJECT_LIMIT = 5;
 
+// Snake food: steps where the food is unreachable with the body as walls but
+// reachable without it. The body is not a wall — it moves every step (the
+// tail vacates its cell), so rings around the food and body-blocked
+// corridors open up on their own and this state never relocates the food on
+// its own timescale. The limit is only a safety net against the snake
+// endlessly circling its own ring around the food (the survival steering
+// keeps following the perimeter in a closed loop).
+static const int SNAKE_BODY_STALE_LIMIT = 200;
+
 // Snake BFS ring queue capacity (power of two — indexed with & mask). The
 // queue only holds the live BFS waves: a wave on a 128x64 grid is at most
 // 2 x 64 = 128 cells (two x solutions per row), two live waves <= 256, so
 // 512 leaves a 2x margin. Overflow fails the search -> survival steer.
 static const size_t SNAKE_QUEUE_CAP = 512;
+
+// Snake Color = "gray": body brightness at the neck (hsv value; s = 0 makes
+// hsv_to_rgb a pure grayscale). Brighter than the bottom widgets (80) and
+// dimmer than the clock (255); the gradient falls to 60% toward the tail
+// (~108), the head stays white (1.0) in both color modes.
+static const float SNAKE_GRAY_V = 180.0f / 255.0f;
 
 // Vivid colors for screensaver balls
 static const uint8_t BALL_PALETTE[][3] = {
@@ -80,6 +95,29 @@ static const int BALL_PALETTE_SIZE = (int) (sizeof(BALL_PALETTE) / sizeof(BALL_P
 // LVGL RGB565 (no byte swap) word from 8-bit channels, matching lv_color_make.
 static inline uint16_t rgb888_to_rgb565(uint8_t r, uint8_t g, uint8_t b) {
   return (uint16_t) (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+// Extra-dim overlay dimming: every overlay pixel channel is scaled by
+// OVERLAY_DIM_SCALE/255 so the overlay stays visible but does not glare at
+// night (brightness == 1) — the overlay equivalent of the clock label's
+// color_clock_dim switch. Factor derivation: the strict clock-anchored scale
+// (40/255, brightest overlay pixel = dim clock) crushes mid colors (snow
+// 50 -> 8) below what the panel/eye can separate at brightness 1/255.
+// Instead the overlay's perceived brightness drops by the same 40/255 factor
+// the clock's value drops by: (40/255)^(1/2.2) ~= 0.431 -> 110/255
+// (gamma 2.2). Applied at BOTH overlay output paths (the render_() draw loop
+// and the on_flush_start bake) so the panel and the LVGL buffer always carry
+// the same colors.
+static const uint8_t OVERLAY_DIM_SCALE = 110;  // out of 255
+
+// RGB565 word for an overlay pixel, scaled down in extra-dim mode
+static inline uint16_t overlay_rgb565(bool extra_dim, uint8_t r, uint8_t g, uint8_t b) {
+  if (extra_dim) {
+    r = (uint8_t) ((r * OVERLAY_DIM_SCALE + 127) / 255);
+    g = (uint8_t) ((g * OVERLAY_DIM_SCALE + 127) / 255);
+    b = (uint8_t) ((b * OVERLAY_DIM_SCALE + 127) / 255);
+  }
+  return rgb888_to_rgb565(r, g, b);
 }
 
 static int rand_int(int min_val, int max_val) {
@@ -284,9 +322,11 @@ void WeatherStation::refresh_sky_cache_() {
   this->sky_pixels_.clear();
   int horizon = this->panel_h_ / 2;
 
-  // Horizon indicators: one pixel at each end of the horizon line
-  this->sky_pixels_.push_back({0, (int16_t) horizon, 40, 40, 40});
-  this->sky_pixels_.push_back({(int16_t) (this->panel_w_ - 1), (int16_t) horizon, 40, 40, 40});
+  // Horizon indicators: one pixel at each end of the horizon line. 80 = the
+  // date/custom text label level, so the uniform extra-dim overlay scaling
+  // (overlay_rgb565) needs no color exceptions.
+  this->sky_pixels_.push_back({0, (int16_t) horizon, 80, 80, 80});
+  this->sky_pixels_.push_back({(int16_t) (this->panel_w_ - 1), (int16_t) horizon, 80, 80, 80});
 
   // Sun
   if (!this->sun_rising_.empty() && !this->sun_setting_.empty()) {
@@ -405,7 +445,7 @@ void WeatherStation::on_flush_start(uint8_t *data, uint32_t stride_bytes, uint32
   for (const auto &p : this->prev_pixels_) {
     if (p.x < 0 || p.x >= this->panel_w_ || p.y < 0 || p.y >= this->panel_h_)
       continue;
-    words[(size_t) p.y * stride_px + p.x] = rgb888_to_rgb565(p.r, p.g, p.b);
+    words[(size_t) p.y * stride_px + p.x] = overlay_rgb565(this->extra_dim_, p.r, p.g, p.b);
   }
   this->overlay_buf_dirty_ = true;
 }
@@ -482,7 +522,7 @@ void WeatherStation::render_() {
   // restore never races a fresh pixel landing on the same cell in one tick
   // (the fresh color wins).
   for (const auto &p : this->pixels_) {
-    this->draw_pixel_raw_(p.x, p.y, rgb888_to_rgb565(p.r, p.g, p.b));
+    this->draw_pixel_raw_(p.x, p.y, overlay_rgb565(this->extra_dim_, p.r, p.g, p.b));
   }
 
   std::swap(this->prev_pixels_, this->pixels_);
@@ -1355,6 +1395,13 @@ void WeatherStation::set_snake_skill(const std::string &v) {
     this->snake_mistake_p_ = 0.05f;
 }
 
+void WeatherStation::set_snake_color(const std::string &v) {
+  // "gray": monochrome body gradient (SNAKE_GRAY_V at the neck -> 60% at the
+  // tail, head stays white). Anything else ("rainbow" and unknown values)
+  // keeps the fhlcd hue-drifting gradient.
+  this->snake_gray_ = (v == "gray");
+}
+
 // Blocked cell for movement / spawn / food: panel border, snake body or a
 // live widget pixel (the background snapshot IS the obstacle map — it is
 // rewritten from the LVGL buffer on every flush, so it is always current).
@@ -1369,10 +1416,13 @@ bool WeatherStation::snake_cell_blocked_(int x, int y) const {
 
 // Free for pathfinding: same predicate, with one exempt cell (the BFS target
 // or the vacating tail — both are reachable/occupied-but-leaving cells).
-bool WeatherStation::snake_cell_free_(uint16_t idx, uint16_t exempt) const {
+// ignore_body skips the body-occupancy check (glyphs and the border still
+// block) — the snake body is not a permanent wall: it moves every step and
+// the tail vacates its cell, so body enclosures are temporary.
+bool WeatherStation::snake_cell_free_(uint16_t idx, uint16_t exempt, bool ignore_body) const {
   if (idx == exempt)
     return true;
-  if (this->snake_occ_ != nullptr && test_bit(this->snake_occ_.get(), (int) idx))
+  if (!ignore_body && this->snake_occ_ != nullptr && test_bit(this->snake_occ_.get(), (int) idx))
     return false;
   return !(this->bg_valid_ && this->bg_[idx] != 0);
 }
@@ -1423,11 +1473,18 @@ void WeatherStation::update_snake_() {
   for (size_t i = 0; i < n; i++) {
     // Gradient body (port of the fhlcd snake render): hue drifts +7 deg per
     // step, segments fan out +60 deg head to tail, saturation and value fall
-    // off toward the tail; the head is plain white
+    // off toward the tail; the head is plain white. Gray mode ("Snake Color"
+    // select): s = 0 makes hsv_to_rgb a pure grayscale with the same value
+    // falloff — SNAKE_GRAY_V (180) at the neck down to ~108 at the tail;
+    // the hue drift keeps running but has no visible effect at s = 0.
     float t = (float) i / (float) n;
     float hue = std::fmod(this->snake_hue_ + t * 60.0f, 360.0f);
     float sat = 1.0f - t * 0.4f;
     float val = 1.0f - t * 0.4f;
+    if (this->snake_gray_) {
+      sat = 0.0f;
+      val = SNAKE_GRAY_V * (1.0f - t * 0.4f);
+    }
     if (i == 0) {
       sat = 0.0f;
       val = 1.0f;
@@ -1524,6 +1581,7 @@ void WeatherStation::snake_spawn_food_() {
     if (this->snake_cell_free_(idx, SNAKE_NO_FOOD)) {
       this->snake_food_ = idx;
       this->snake_food_stale_ = 0;
+      this->snake_food_body_stale_ = 0;
       this->snake_food_rejects_ = 0;
       // New food — new BFS tie-break rotation (see snake_bfs_next_)
       this->snake_bfs_rot_ = (uint8_t) rand_int(0, 3);
@@ -1559,6 +1617,7 @@ void WeatherStation::snake_steer_() {
         this->snake_dir_x_ = (int8_t) dx;
         this->snake_dir_y_ = (int8_t) dy;
         this->snake_food_stale_ = 0;
+        this->snake_food_body_stale_ = 0;
         return;
       }
       // The check refused the move. If it was the eat move itself, this food
@@ -1577,7 +1636,25 @@ void WeatherStation::snake_steer_() {
       return;
     }
   }
-  // No path to the food (walled in by glyphs and the body): survive, and
+  // No path to the food with the body as walls. The body is not a wall: it
+  // moves every step (the tail vacates its cell), so a body enclosure — the
+  // food inside a ring of the snake, or a corridor the snake's own body
+  // blocks while approaching — is temporary. Re-check reachability ignoring
+  // the body: a body-blocked food never counts toward the stale limit (it
+  // only feeds the much looser safety net below), while a food walled in by
+  // glyphs alone (pockets inside "0"/"8" glyphs) still relocates.
+  if (this->snake_can_reach_(this->snake_food_, head, true)) {
+    this->snake_food_body_stale_++;
+    if (this->snake_food_body_stale_ >= SNAKE_BODY_STALE_LIMIT) {
+      // Safety net: the snake keeps circling its own ring around the food
+      ESP_LOGI(TAG, "snake food body-locked, relocating (score=%d)", this->snake_score_);
+      this->snake_spawn_food_();  // resets both counters
+      return;
+    }
+    this->snake_survival_steer_();
+    return;
+  }
+  // Unreachable even without the body — a glyph pocket: survive, and
   // relocate the food if this drags on
   this->snake_food_stale_++;
   if (this->snake_food_stale_ >= SNAKE_STALE_LIMIT) {
@@ -1634,7 +1711,10 @@ bool WeatherStation::snake_is_safe_move_(int nx, int ny) {
 
 // Port of canReach: BFS from `from` to `to` over free cells; `to` is exempt
 // from the blocked check (it is occupied in occ but is the destination).
-bool WeatherStation::snake_can_reach_(uint16_t from, uint16_t to) {
+// With ignore_body the snake body is treated as passable (glyphs and the
+// border still block) — used to distinguish a permanent glyph pocket from a
+// temporary body enclosure in the stale logic.
+bool WeatherStation::snake_can_reach_(uint16_t from, uint16_t to, bool ignore_body) {
   if (from == to)
     return true;
   if (this->snake_visited_ == nullptr || this->snake_queue_ == nullptr)
@@ -1669,7 +1749,7 @@ bool WeatherStation::snake_can_reach_(uint16_t from, uint16_t to) {
       uint16_t nb = (uint16_t) (ny * w + nx);
       if (test_bit(visited, (int) nb))
         continue;
-      if (!this->snake_cell_free_(nb, to))
+      if (!this->snake_cell_free_(nb, to, ignore_body))
         continue;
       set_bit(visited, (int) nb, true);
       if (qt - qh >= SNAKE_QUEUE_CAP)

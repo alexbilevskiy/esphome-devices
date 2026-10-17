@@ -722,6 +722,7 @@ output:
           if (extra_dim != id(last_extra_dim)) {
             // Widget visibility changes only on extra-dim transitions
             id(last_extra_dim) = extra_dim;
+            id(ws).set_extra_dim(extra_dim);
             lv_obj_t *widgets[] = {
               id(date_label), id(temp_inside_label), id(temp_outside_group),
               id(co2_label), id(humidity_label), id(wind_label),
@@ -946,6 +947,19 @@ select:
     on_value:
       then:
         - lambda: id(ws).set_snake_skill(x);
+
+  - platform: template
+    name: "Snake Color"
+    id: snake_color
+    options:
+      - "rainbow"
+      - "gray"
+    initial_option: "rainbow"
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_snake_color(x);
 
 number:
   - platform: template

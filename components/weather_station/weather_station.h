@@ -64,6 +64,12 @@ class WeatherStation : public Component {
 
   void set_display(display::Display *display) { this->display_ = display; }
 
+  // Extra-dim mode flag (from the brightness output write_action): overlay
+  // pixels are drawn dimmed (OVERLAY_DIM_SCALE in weather_station.cpp)
+  // instead of full brightness — the overlay equivalent of the clock label's
+  // color_clock_dim switch. Nothing is hidden, only colors change.
+  void set_extra_dim(bool v) { this->extra_dim_ = v; }
+
   void set_simulate_precip(const std::string &v) { this->simulate_precip_ = v; }
   void set_simulate_precip_strength(float v) { this->simulate_precip_strength_ = v; }
   void set_simulate_wind_speed(float v) { this->simulate_wind_speed_ = v; }
@@ -101,6 +107,11 @@ class WeatherStation : public Component {
   // ("careful" = 0, "normal" = 0.05, "reckless" = 0.2) — the source of
   // mortality for an otherwise near-perfect AI
   void set_snake_skill(const std::string &v);
+
+  // Snake Color select: "rainbow" (fhlcd-style hue-drifting gradient,
+  // default) or "gray" (monochrome gradient, SNAKE_GRAY_V at the neck
+  // falling to 60% toward the tail; the head stays white in both modes)
+  void set_snake_color(const std::string &v);
 
   // Exclusion rects: YAML layer reads LVGL widget bounding boxes and pushes
   // them here once per second (clear -> add... -> commit). commit also
@@ -189,7 +200,11 @@ class WeatherStation : public Component {
   // head can still reach the simulated tail — the move must not wall the
   // snake in
   bool snake_is_safe_move_(int nx, int ny);
-  bool snake_can_reach_(uint16_t from, uint16_t to);
+  // ignore_body: treat the snake body as passable — used by the stale logic
+  // in snake_steer_ to tell a permanent glyph pocket (unreachable even
+  // without the body) from a temporary body enclosure (rings around the
+  // food, body-blocked corridors), which opens up as the tail vacates cells
+  bool snake_can_reach_(uint16_t from, uint16_t to, bool ignore_body = false);
   // BFS start -> target; on success returns the first path step in `next`.
   // Implemented as a BFS from the food: the first cell that discovers the
   // head is a head-neighbor on a shortest path. Neighbor expansion order is
@@ -199,12 +214,19 @@ class WeatherStation : public Component {
   bool snake_bfs_next_(uint16_t start, uint16_t target, uint16_t &next);
   int snake_flood_fill_(int sx, int sy);
   bool snake_cell_blocked_(int x, int y) const;
-  bool snake_cell_free_(uint16_t idx, uint16_t exempt) const;
+  // ignore_body: skip the body-occupancy check (glyphs and the border still
+  // block) — see snake_can_reach_
+  bool snake_cell_free_(uint16_t idx, uint16_t exempt, bool ignore_body = false) const;
 
   int panel_w_{128};
   int panel_h_{64};
 
   display::Display *display_{nullptr};
+
+  // Extra-dim mode (panel brightness == 1): overlay pixels are drawn dimmed
+  // (overlay_rgb565 in weather_station.cpp) instead of full brightness —
+  // same treatment as the clock label's dim color switch
+  bool extra_dim_{false};
 
   // Background snapshot (RGB565 words, same layout as the LVGL draw buffer).
   // Erase = write the snapshot word back, which restores the exact composited
@@ -304,12 +326,23 @@ class WeatherStation : public Component {
   // Consecutive steps with no path to the food; at SNAKE_STALE_LIMIT the
   // food is relocated (it can be fully walled in by glyphs and the body)
   int snake_food_stale_{0};
+  // Consecutive steps where the food is unreachable with the body as walls
+  // but reachable without it (temporary body enclosure: rings around the
+  // food, body-blocked corridors — the body moves and the path reopens).
+  // Does NOT relocate at SNAKE_STALE_LIMIT; at the much looser
+  // SNAKE_BODY_STALE_LIMIT it is a safety net against the snake endlessly
+  // circling its own ring around the food
+  int snake_food_body_stale_{0};
   // Rejected eat moves on the current food; at SNAKE_EAT_REJECT_LIMIT the
   // food is relocated (with mistakes disabled a fully fatal pocket would
   // livelock the approach-refuse-retreat cycle forever)
   int snake_food_rejects_{0};
   // Probability of skipping the safety check per step (Snake Skill select)
   float snake_mistake_p_{0.05f};
+  // Snake Color select: "gray" = monochrome body gradient (SNAKE_GRAY_V at
+  // the neck, falling to 60% toward the tail, head stays white); anything
+  // else = the fhlcd rainbow gradient
+  bool snake_gray_{false};
   // BFS neighbor expansion order rotation (0-3), rolled once per food spawn:
   // constant for the food's lifetime so the recomputed path keeps the same
   // L-shape (one straight angle approach), varied across foods so equal-length

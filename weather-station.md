@@ -306,7 +306,12 @@ The mistake roll is what makes the snake mortal: on intermediate approach steps 
 
 Example (modeled on the b10 "С" glyph, food in the bottom-right inner corner): the mouth is 2px tall. Entering via the top row leaves the bottom row as the only escape — which the body blocks after the eat — so an unchecked eat means the head coils through the ~5-cell left pocket and dies; entering via the bottom row leaves the top row free and the snake walks out. The BFS tie-break rotation is a coin flip per food, so a pocket visit ends in a safe eat, a refused eat (retreat and retry) or — with the mistake roll fired at the eat step — death.
 
-**Unreachable food (two relocation triggers):** if no path to the food exists for 25 consecutive steps (`SNAKE_STALE_LIMIT` — fully walled in by glyphs and the body), or the safety check refuses the eat move 5 times on the same food (`SNAKE_EAT_REJECT_LIMIT` — a fully fatal pocket would livelock the approach-refuse-retreat cycle in `careful` mode, where no mistake ever resolves it), the food is relocated (`ESP_LOGI "snake food unreachable, relocating"`). Food spawns on any free cell (rejection sampling, 1000 tries) — pocket apples are welcome, they make traps.
+**Unreachable food (three relocation triggers):** the navigation BFS (`snake_bfs_next_`) treats both glyphs and the snake body as walls; when it finds no path, reachability is re-checked with the body ignored (`snake_can_reach_` with `ignore_body` — glyphs and the border still block). The body is not a permanent wall: it moves every step (the tail vacates its cell), so body enclosures are temporary and mostly never relocate the food at all:
+- **Glyph pocket** — the food is unreachable even without the body (interiors of "0"/"8"-like glyphs): if this persists for 25 consecutive steps (`SNAKE_STALE_LIMIT`), the food is relocated (`ESP_LOGI "snake food unreachable, relocating"`).
+- **Body enclosure** — the food sits inside a ring of the snake, or a corridor is blocked by the snake's own body while approaching (which is what used to relocate the food during long approaches: the path "blinks" whenever the body overlaps it, and the old logic counted those steps toward the same 25-step limit). This never triggers the stale relocation; it only counts toward `SNAKE_BODY_STALE_LIMIT` (200 steps ≈ 4 s at the default 50 px/s) — a safety net against the snake endlessly circling its own ring around the food (`ESP_LOGI "snake food body-locked, relocating"`).
+- **Fatal eat pocket** — the safety check refuses the eat move 5 times on the same food (`SNAKE_EAT_REJECT_LIMIT` — a fully fatal pocket would livelock the approach-refuse-retreat cycle in `careful` mode, where no mistake ever resolves it): relocated too.
+
+Food spawns on any free cell (rejection sampling, 1000 tries) — pocket apples are welcome, they make traps.
 
 **Search scratch:** 1-bit body occupancy bitmap + 1-bit per-search visited bitmap + a 512-entry BFS ring queue, `1+1+1 KB` (3 KB) at 128x64 (allocated once in `setup()` when the panel fits uint16_t packed positions, reused in place — no per-step allocations; down from 48 KB of byte/uint16 arrays — the queue only holds the live BFS waves, each at most 128 cells on 128x64, and overflow fails the search into survival steering). Normal step: 1 BFS + 1 reachability; survival steps add up to 4 flood fills. The BFS runs from the food and returns the first step without a parent array (the first cell to discover the head is a head-neighbor on a shortest path). Each search zeroes the 1 KB visited bitmap — cheaper than the old 8 KB array.
 
@@ -315,7 +320,11 @@ Example (modeled on the b10 "С" glyph, food in the bottom-right inner corner): 
 - Food: a red pixel spawned on any free cell (rejection sampling, 1000 tries) — pocket apples are welcome, they make traps. If no free cell exists, a `no food` sentinel puts the AI in permanent survival mode until the next respawn.
 - No HUD (the Go original had an optional score/deaths overlay): the panel UI is busy, score lives in the log. AI mistake level: the `Snake Skill` select.
 
-**Rendering:** each tick the food and the whole body are pushed into `pixels_` (last — above rain/water/balls on shared pixels). Body color is the original's gradient: hue drifts +7° per step, segments fan out +60° head-to-tail with saturation/value falling to 60% toward the tail; the head is white. Erase goes through the standard background-snapshot restore. The snake starts after the first valid snapshot (`bg_valid_`, ~1s after boot/mode switch) — before that every cell looks free and it would spawn inside a glyph.
+**Rendering:** each tick the food and the whole body are pushed into `pixels_` (last — above rain/water/balls on shared pixels). Body color scheme is chosen by the `Snake Color` select (`rainbow` / `gray`, restored after reboot, default `rainbow`):
+- `rainbow` (the original's gradient): hue drifts +7° per step, segments fan out +60° head-to-tail with saturation/value falling to 60% toward the tail; the head is white.
+- `gray`: monochrome — saturation forced to 0 (`hsv_to_rgb` with `s = 0` yields r = g = b = v), the same value falloff applies: 180 at the neck (`SNAKE_GRAY_V`, brighter than the bottom widgets at 80, dimmer than the clock at 255) falling to ~108 at the tail; the head stays white in both modes. The hue drift keeps running but has no visible effect at saturation 0.
+
+Erase goes through the standard background-snapshot restore. The snake starts after the first valid snapshot (`bg_valid_`, ~1s after boot/mode switch) — before that every cell looks free and it would spawn inside a glyph.
 
 **Speed:** `Snake Speed` number entity, 5-200 px/s (step 5, default 50, restored after reboot). Step interval = `1000/speed` ms, clamped to >= 5ms; above 50 px/s several steps run per 20ms render tick (capped at 8 per tick). The original ran a fixed 100ms tick (10 px/s at its 8px cells) — the default here (50 px/s at 1px cells) matches that pace on this panel.
 
@@ -337,7 +346,7 @@ Sun and moon position indicators travel along the **screen perimeter** — the p
 
 Transitions are smooth: sunrise/moonrise at `(0, horizon)`, sunset/moonset at `(panel_width-1, horizon)`.
 
-**Horizon indicators:** Two dim gray (40, 40, 40) pixels at the left and right edges of the horizon line (y = panel_height/2), always visible.
+**Horizon indicators:** Two gray (80, 80, 80) pixels at the left and right edges of the horizon line (y = panel_height/2), always visible. (80 = the date/custom text label level, so the uniform extra-dim overlay scaling needs no exceptions.)
 
 **Body rendering:** Each body (sun/moon) is drawn as a main pixel plus up to 2 adjacent neighbors for a thicker indicator:
 - Sun: yellow (255, 220, 0)
@@ -375,6 +384,8 @@ Brightness is controlled via the `Brightness` light entity and the `Auto Brightn
 All 11 values (5 lux thresholds + 6 brightness levels) are editable from Home Assistant via template number entities (`Curve Lux 1-5`, `Curve Brightness 1-6`) and are restored after reboot (`restore_value: true`). Lux thresholds are clamped to remain strictly increasing. No hysteresis — a lux value oscillating at a band boundary will toggle brightness between the adjacent bands.
 
 **Extra dim mode** (effective brightness == 1): hides all non-essential widgets (date, temperatures, CO2, humidity, wind, forecast, custom text). Only the clock and particle canvas (sky arc + precipitation) remain visible. Clock color switches from white (255,255,255) to dim gray (40,40,40) to compensate for the HUB75 driver's brightness curve difference vs BCM-based drivers.
+
+**Overlay dimming:** the whole overlay (sky arc, precipitation, water, screensavers) is not hidden in extra dim — it dims like the clock. Every overlay pixel channel is scaled by `OVERLAY_DIM_SCALE`/255 (110/255, constant in `weather_station.cpp`) at both overlay output paths (the `render_()` draw loop and the `on_flush_start` bake), so the panel and the LVGL buffer always carry the same colors; the mode flag arrives via `set_extra_dim()` from the brightness output's `write_action` transition block. Factor derivation: the strict clock-anchored scale (40/255 — brightest overlay pixel equal to the dim clock) crushes mid colors (snow 50 → 8) below what the panel/eye can separate at brightness 1/255; instead the overlay's perceived brightness drops by the same 40/255 factor the clock's value drops by: (40/255)^(1/2.2) ≈ 0.431 → 110/255 (gamma 2.2). Particle/ball/snake/water-CA mechanics are untouched — only colors change. Horizon markers are 80,80,80 (the date/custom text label level), so the uniform scaling needs no color exceptions.
 
 **Fallback:** in `als` mode, before the first lux packet arrives (e.g. after boot), the time-of-day logic is used instead.
 
@@ -457,6 +468,7 @@ All template sensors should have availability templates guarding against missing
 | Screensaver Collisions | switch | Ball-ball elastic collisions, default off |
 | Snake Speed | number (slider) | 5-200 px/s, default 50 (snake mode step rate) |
 | Snake Skill | select | Mistake probability per step: `careful` (0%) / `normal` (5%) / `reckless` (20%), default `normal` |
+| Snake Color | select | Body color scheme: `rainbow` (hue-drifting gradient, default) / `gray` (monochrome gradient) |
 | RGB Led | light (esp32_rmt_led_strip) | Onboard WS2812 LED |
 | Indicator TX | light (binary) | TX indicator LED |
 | Restart | button | Diagnostic restart |
@@ -514,6 +526,11 @@ struct HealRecord {
 ```cpp
 // Attach the display for direct-to-framebuffer overlay rendering (from on_boot)
 void set_display(display::Display *display);
+
+// Extra-dim mode flag (from the brightness output write_action): overlay
+// pixels are drawn dimmed (OVERLAY_DIM_SCALE) instead of full brightness —
+// the overlay equivalent of the clock's color_clock_dim switch
+void set_extra_dim(bool v);
 
 // Flush-path hooks (from the LVGL on_flush_start / on_flush_finish display
 // triggers, with the LVGL draw buffer: RGB565, stride in bytes). flush_start:
