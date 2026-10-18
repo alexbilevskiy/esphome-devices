@@ -603,12 +603,17 @@ interval:
             ESP_LOGI("fps", "L:%u I:%u", (unsigned) id(lvgl_fps), (unsigned) i_fps);
           } else {
             lv_obj_add_flag(id(fps_label), LV_OBJ_FLAG_HIDDEN);
-            if (!id(api_connected_global) && !id(extra_dim_global)) {
-              lv_label_set_text(id(custom_text_line1), "no connection");
-              lv_label_set_text(id(custom_text_line2), "");
-              return;
+            // Text priority: component status message (e.g. the snake death
+            // overlay) > no-connection notice > Custom text input
+            std::string text = id(ws).get_status_message();
+            if (text.empty()) {
+              if (!id(api_connected_global) && !id(extra_dim_global)) {
+                lv_label_set_text(id(custom_text_line1), "no connection");
+                lv_label_set_text(id(custom_text_line2), "");
+                return;
+              }
+              text = id(custom_text_input).state;
             }
-            std::string text = id(custom_text_input).state;
             if (text.empty() || id(extra_dim_global)) {
               lv_label_set_text(id(custom_text_line1), "");
               lv_label_set_text(id(custom_text_line2), "");
@@ -932,21 +937,7 @@ select:
     optimistic: true
     on_value:
       then:
-        - lambda: id(ws).set_screensaver_mode(x);
-
-  - platform: template
-    name: "Snake Skill"
-    id: snake_skill
-    options:
-      - "careful"
-      - "normal"
-      - "reckless"
-    initial_option: "normal"
-    restore_value: true
-    optimistic: true
-    on_value:
-      then:
-        - lambda: id(ws).set_snake_skill(x);
+         - lambda: id(ws).set_screensaver_mode(x);
 
   - platform: template
     name: "Snake Color"
@@ -1063,6 +1054,19 @@ number:
     on_value:
       then:
         - lambda: id(ws).set_snake_speed(x);
+
+  - platform: template
+    name: "Snake Growth"
+    id: snake_growth
+    min_value: 1.0
+    max_value: 20.0
+    step: 1.0
+    initial_value: 1.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_snake_growth((int) x);
 
   - platform: template
     name: "Curve Lux 1"
@@ -1388,6 +1392,15 @@ text_sensor:
   - platform: homeassistant
     id: forecast_icon_2_state
     entity_id: sensor.forecast_icon_2
+  - platform: template
+    name: "Snake Death Reason"
+    id: snake_death_reason
+    icon: mdi:snake
+    update_interval: 1s
+    lambda: |-
+      if (id(ws).get_snake_dead_until_ms() != 0)
+        return std::string(id(ws).get_snake_death_reason());
+      return std::string("none");
 
 status_led:
   pin:
