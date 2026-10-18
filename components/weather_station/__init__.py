@@ -1,7 +1,8 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome import automation
 from esphome.const import CONF_ID
+
+CONF_SCREENSHOT_PORT = "screenshot_port"
 
 weather_station_ns = cg.esphome_ns.namespace("weather_station")
 WeatherStation = weather_station_ns.class_("WeatherStation", cg.Component)
@@ -11,6 +12,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(): cv.declare_id(WeatherStation),
         cv.Required("panel_width"): cv.int_,
         cv.Required("panel_height"): cv.int_,
+        # HTTP screenshot server port (ws_screenshot.h); unset = disabled
+        cv.Optional(CONF_SCREENSHOT_PORT): cv.port,
     }
 )
 
@@ -19,3 +22,5 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_panel_size(config["panel_width"], config["panel_height"]))
+    if (port := config.get(CONF_SCREENSHOT_PORT)) is not None:
+        cg.add(var.set_screenshot_port(port))

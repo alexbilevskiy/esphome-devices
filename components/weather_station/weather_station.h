@@ -7,6 +7,7 @@
 #include "ws_core.h"
 #include "ws_destruction.h"
 #include "ws_precip.h"
+#include "ws_screenshot.h"
 #include "ws_sky.h"
 #include "ws_snake.h"
 #include <cstdint>
@@ -81,6 +82,11 @@ class WeatherStation : public Component, public StatusSink {
   void set_snake_speed(float px_per_s) { this->snake_.set_speed(px_per_s); }
   void set_snake_color(const std::string &v) { this->snake_.set_color(v); }
   void set_snake_growth(int v) { this->snake_.set_growth(v); }
+
+  // Screenshot HTTP server port (0 = disabled, the default). Serves the exact
+  // panel state (background snapshot + overlay) as a PNG at
+  // http://<device-ip>:<port>/screenshot — see ws_screenshot.h
+  void set_screenshot_port(uint16_t port) { this->screenshot_port_ = port; }
 
   // --- Status message slot (StatusSink) ------------------------------------
   // A generic "show this text on the bottom widget" channel: any subsystem
@@ -163,6 +169,10 @@ class WeatherStation : public Component, public StatusSink {
   // Status message slot (see set_status_message): the text the YAML layer
   // renders on the bottom widget instead of the Custom text input
   char status_message_[96]{""};
+
+  // Screenshot HTTP server (ws_screenshot.h); disabled unless a port is set
+  uint16_t screenshot_port_{0};
+  WsScreenshot screenshot_{};
 };
 
 }  // namespace esphome::weather_station

@@ -30,9 +30,13 @@ void WeatherStation::setup() {
   this->pixels_.reserve(256);
   this->prev_pixels_.reserve(256);
   this->last_render_ms_ = millis() - 20;  // first render tick fires immediately
+  if (this->screenshot_port_ != 0)
+    this->screenshot_.begin(this->screenshot_port_, &this->panel_, &this->prev_pixels_);
 }
 
 void WeatherStation::on_flush_start(uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h) {
+  if (this->screenshot_.paused())
+    return;  // capture reads bg_ — a flush inside the window sends a UI-only frame (≤20 ms overlay blink)
   if (data == nullptr || !this->panel_.has_snapshot())
     return;
   if (!this->panel_.copy_snapshot(data, stride_bytes, buf_w, buf_h)) {
@@ -61,6 +65,8 @@ void WeatherStation::on_flush_start(uint8_t *data, uint32_t stride_bytes, uint32
 }
 
 void WeatherStation::on_flush_finish(uint8_t *data, uint32_t stride_bytes, uint32_t buf_w, uint32_t buf_h) {
+  if (this->screenshot_.paused())
+    return;  // same pause contract as on_flush_start (the pair is skipped consistently)
   if (!this->overlay_buf_dirty_ || data == nullptr || !this->panel_.has_snapshot() || !this->panel_.bg_valid())
     return;
   if (buf_w != (uint32_t) this->panel_.width() || buf_h != (uint32_t) this->panel_.height())
@@ -145,6 +151,8 @@ void WeatherStation::render_() {
 void WeatherStation::loop() {
   if (!this->panel_.has_display())
     return;
+  if (this->screenshot_.tick())
+    return;  // capture in progress: prev_pixels_ must stay frozen for the HTTP handler
   uint32_t now = millis();
   uint32_t delta = now - this->last_render_ms_;
   if (delta < 20)

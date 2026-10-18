@@ -53,13 +53,13 @@ This split keeps the component LVGL-agnostic in the sense that it only talks to 
 
 ### Display configuration
 
-The HUB75 display is configured with `update_interval: never` and `auto_clear_enabled: false` — LVGL manages all screen updates. `buffer_size: 100%` + `full_refresh: true` (single full-size buffer, FULL render mode) is required by the overlay architecture: the buffer is a persistent full-screen composited frame that `weather_station` copies as its background snapshot (and `lvgl_screenshot` reads for debugging). Note: PARTIAL mode (without `full_refresh`) reshapes the buffer to each dirty area (`buf_area = inv_area`, stride per-area in lv_refr.c), so the buffer is NOT an accumulated frame there — this was the cause of a corrupted-snapshot bug (screen-wide garbage, particle erosion, "jumping" widgets) that `full_refresh: true` fixed.
+The HUB75 display is configured with `update_interval: never` and `auto_clear_enabled: false` — LVGL manages all screen updates. `buffer_size: 100%` + `full_refresh: true` (single full-size buffer, FULL render mode) is required by the overlay architecture: the buffer is a persistent full-screen composited frame that `weather_station` copies as its background snapshot. Note: PARTIAL mode (without `full_refresh`) reshapes the buffer to each dirty area (`buf_area = inv_area`, stride per-area in lv_refr.c), so the buffer is NOT an accumulated frame there — this was the cause of a corrupted-snapshot bug (screen-wide garbage, particle erosion, "jumping" widgets) that `full_refresh: true` fixed.
 
 ## File Structure
 
 ```
 /opt/src/esphome/
-├── weather-station.yaml           # main ESPHome config (1282 lines)
+├── weather-station.yaml           # main ESPHome config
 ├── weather-station.md             # this document
 ├── fonts/
 │   ├── win_crox5h.bdf             # clock font (18px, proportional)
@@ -69,19 +69,18 @@ The HUB75 display is configured with `update_interval: never` and `auto_clear_en
 ├── icons/
 │   └── (27 PNG icons, 8x8, Yandex weather icon set)
 └── components/
-    ├── weather_station/
-    │   ├── __init__.py            # config schema + codegen
-    │   ├── weather_station.h      # facade WeatherStation (Component): public API, render orchestration
-    │   ├── weather_station.cpp    # facade: setup/loop/flush hooks, mode switch glue, status slot
-    │   ├── ws_core.h/.cpp         # shared types (Pixel, Particle, Ball, ...), helpers, Panel (bg snapshot + raw drawing)
-    │   ├── ws_sky.h/.cpp          # sun/moon arc (SkyLayer)
-    │   ├── ws_precip.h/.cpp       # precipitation particles + water CA (PrecipLayer)
-    │   ├── ws_balls.h/.cpp        # bouncing balls / breakout / pixel bounce (BallLayer)
-    │   ├── ws_destruction.h/.cpp  # breakout holes (DestructionTracker)
-    │   ├── ws_snake.h/.cpp        # snake screensaver (SnakeLayer): plain BFS placeholder, state, lifecycle, render, death/respawn
-    │   └── ws_snake_ai.cpp        # snake AI: the plain BFS search (same class, second TU)
-    └── lvgl_screenshot/
-        └── (screenshot/debug component, serves canvas over HTTP on port 8080)
+    └── weather_station/
+        ├── __init__.py            # config schema + codegen
+        ├── weather_station.h      # facade WeatherStation (Component): public API, render orchestration
+        ├── weather_station.cpp    # facade: setup/loop/flush hooks, mode switch glue, status slot
+        ├── ws_core.h/.cpp         # shared types (Pixel, Particle, Ball, ...), helpers, Panel (bg snapshot + raw drawing)
+        ├── ws_screenshot.h/.cpp   # HTTP screenshot server: panel composite (bg snapshot + overlay) as PNG
+        ├── ws_sky.h/.cpp          # sun/moon arc (SkyLayer)
+        ├── ws_precip.h/.cpp       # precipitation particles + water CA (PrecipLayer)
+        ├── ws_balls.h/.cpp        # bouncing balls / breakout / pixel bounce (BallLayer)
+        ├── ws_destruction.h/.cpp  # breakout holes (DestructionTracker)
+        ├── ws_snake.h/.cpp        # snake screensaver (SnakeLayer): plain BFS placeholder, state, lifecycle, render, death/respawn
+        └── ws_snake_ai.cpp        # snake AI: the plain BFS search (same class, second TU)
 ```
 
 ## Display Layout (128x64)
@@ -594,4 +593,11 @@ Colors use raw 0-255 integer values (`red_int`/`green_int`/`blue_int`) to match 
 
 ## Debugging
 
-The `lvgl_screenshot` component serves the LVGL draw buffer over HTTP on port 8080 as a PNG image, useful for remote debugging without physical access to the panel. Note: it shows the LVGL-composited UI only — the particle/sky overlay lives in the HUB75 framebuffer and is not part of the screenshot.
+The `weather_station` component embeds an HTTP screenshot server, enabled with `screenshot_port:` in the `weather_station:` config block (unset = disabled). Endpoint: `http://<device-ip>:<port>/screenshot`, response is a PNG (`Content-Type: image/png`, chunked).
+
+The image is the exact panel state, composed from the same state the 20ms overlay render tick draws to the panel: the background snapshot `bg_` (the last LVGL-flushed UI frame, with breakout holes already zeroed) composited with the current overlay pixel list `prev_pixels_` — precipitation, water CA, balls/snake, sky arc and extra-dim colors are all included. Overlay colors are quantized through the same `overlay_word()` path the draw loop uses, so the PNG matches the panel pixel-for-pixel. The LVGL draw buffer is not read at all (the overlay only exists there for milliseconds between the flush hooks), so the server has no LVGL dependency.
+
+Implementation notes:
+
+- **Pause protocol:** the HTTP handler runs in the httpd task, while every panel state mutation happens in the main task (render tick, flush hooks). Before reading `bg_`/`prev_pixels_`, the handler requests a pause via a flag handshake: it sets `pause_requested_` (after draining a stale ack token — a previous request may have timed out after the main loop had already acknowledged), the facade `loop()`'s `tick()` sets `paused_` and gives the ack semaphore, the flush hooks early-return, the handler encodes, then clears the flag (the next `tick()` unpauses). The pause lasts a few milliseconds; the only visible side effect is a possible one-frame overlay blink if an LVGL flush lands inside the window (the flush then sends a UI-only frame, and the next render tick restores the overlay within 20ms).
+- **Streaming PNG encoder:** stored (uncompressed) deflate blocks — one image row per IDAT chunk (a valid PNG may contain multiple IDATs, decoders concatenate them), each written directly into the chunked HTTP response as it is built: PNG signature + IHDR → zlib header `78 01` → per row a stored block (`[BFINAL/BTYPE][LEN][~LEN][filter 0 + RGB row]`) → final 4-byte Adler-32 → IEND. CRC-32 is a self-contained bitwise implementation (zlib/PNG-compatible, verified byte-for-byte against reference decoders offline). Zero heap allocations: all scratch (chunk buffer, per-row overlay colors + presence bits, ~900 B at the 128 px `kMaxWidth` bound) lives on the handler stack; wider panels return an error. The httpd task uses the IDF default 4 KB stack — a bigger stack would push the nearly-exhausted internal heap past its floor, and per-connection allocations (session, lwIP pbufs) would start failing: the server would accept and instantly close every connection (silent connections get a FIN, connections with a request get a RST). A 128x64 truecolor screenshot is ~25 KB.

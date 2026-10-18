@@ -28,10 +28,6 @@ external_components:
       type: local
       path: components
     components: [weather_station]
-  # - source:
-  #     type: local
-  #     path: components
-  #   components: [lvgl_screenshot]
 
 # psram:
 #   mode: octal
@@ -310,6 +306,7 @@ weather_station:
   id: ws
   panel_width: ${panel_width}
   panel_height: ${panel_height}
+  screenshot_port: 8080
 
 display:
   - platform: hub75
@@ -334,9 +331,6 @@ display:
     lat_pin: GPIO39
     oe_pin: GPIO18
     clk_pin: GPIO17
-
-# lvgl_screenshot:
-#   port: 8080
 
 lvgl:
   id: lvgl_ui
@@ -660,6 +654,11 @@ interval:
               }
             }
           }
+      # Snake Death Reason: publish only on change (no periodic publish spam)
+      - lambda: |-
+          const char *reason = id(ws).get_snake_death_reason();
+          if (id(snake_death_reason).state != reason)
+            id(snake_death_reason).publish_state(reason);
       # Screensaver: push current widget bounding boxes as exclusion rects
       # (always, regardless of mode). Hidden widgets are skipped, so in extra
       # dim mode almost the whole panel becomes free; collapsed labels
@@ -1396,9 +1395,9 @@ text_sensor:
     name: "Snake Death Reason"
     id: snake_death_reason
     icon: mdi:snake
-    update_interval: 1s
-    lambda: |-
-      return std::string(id(ws).get_snake_death_reason());
+    update_interval: never
+    # Published from the 1s interval only when the value changes (the
+    # component keeps the last reason until the next death)
 
 status_led:
   pin:
