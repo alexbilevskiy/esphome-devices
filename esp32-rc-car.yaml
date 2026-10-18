@@ -1,6 +1,21 @@
 esphome:
   name: esp32-rc-car
   friendly_name: esp32-rc-car
+  # Template numbers publish initial_value at boot but never run their
+  # set_action, and the servo component boots detached with output level 0
+  # (Servo::setup() -> detach() -> set_level(0)). Result: HA shows 100 while
+  # the drive PWM is actually 0%. Re-apply whatever the numbers show (initial
+  # or restored) through the normal set path; number.set runs set_action even
+  # when the value is unchanged (TemplateNumber::control() has no dedupe).
+  on_boot:
+    priority: -100
+    then:
+      - number.set:
+          id: speed_r
+          value: !lambda 'return id(speed_r).state;'
+      - number.set:
+          id: speed_l
+          value: !lambda 'return id(speed_l).state;'
 
 esp32:
   board: wemos_d1_mini32
@@ -12,10 +27,24 @@ external_components:
   - source: github://fsievers22/esphome-ble-remote@master
     components: [ ble_client_hid ]
     refresh: 1d
+  - source:
+      type: local
+      path: components
+    components: [ lidar ]
+
+# LiDAR data UART (LDS02RR streams only; motor is driven via PWM, no TX needed)
+uart:
+  - id: lidar_uart
+    rx_pin: GPIO23
+    baud_rate: 115200
+    rx_buffer_size: 1024
 
 logger:
+  # baud_rate: 0 is required: the car uses GPIO1/GPIO3 (console pins) for motor
+  # control, so the UART log sink must stay off. Logs still flow over WiFi
+  # (`esphome.sh logs`); do NOT re-enable the UART sink with these pins.
   baud_rate: 0
-  level: WARN
+  level: DEBUG
 
 api:
 ota:
@@ -34,14 +63,66 @@ wifi:
   power_save_mode: none
 
 output:
+  # GPIO3 (RXD) is a console pin — valid only with the UART log sink disabled
+  # (see logger above). Console output over USB dies once setup starts; use
+  # `esphome.sh logs` for logs.
+  #
+  # LEDC channel mapping (esphome ledc_output.cpp): channel N -> speed mode
+  # N<8 ? HIGH : LOW, timer (N % 8) / 2. Channels sharing a timer MUST share
+  # the frequency — the later setup reconfigures the timer for everyone on it,
+  # which is what made the lidar motor pulse before (it shared a timer with
+  # the 50 Hz servo). Layout: T0 = 1 kHz (both drive ESCs), T1 = 10 kHz
+  # (lidar), T2 = 50 Hz (steering).
   - platform: ledc
     pin: RXD
     id: gpio_pwm_l
     frequency: 1000 Hz
+    channel: 0
   - platform: ledc
     pin: GPIO16
     id: gpio_pwm_r
     frequency: 1000 Hz
+    channel: 1
+  # LiDAR motor PWM (LDS02RR needs ~5 Hz; duty is manual, PID is opt-in)
+  - platform: ledc
+    pin: GPIO19
+    id: lidar_motor_pwm
+    frequency: 10 kHz
+    channel: 2
+  # Front steering servo (S20F, 180 deg, 500-2500us pulse)
+  - platform: ledc
+    pin: GPIO5
+    id: steering_pwm
+    frequency: 50 Hz
+    channel: 4
+
+lidar:
+  id: lidar_main
+  uart_id: lidar_uart
+  motor_output: lidar_motor_pwm
+  target_hz: 5.0
+  # Motor PID: stock kaiaai gains (kp 3e-3, ki 1e-3, kd 0) limit-cycle the
+  # motor full-on/full-off, and a hot kd (0.05) amplified measurement jitter
+  # into duty swings 10%-100% at a flat 5 Hz. Current values are detuned and
+  # the PID input is EMA-filtered; tune while watching the 1 Hz
+  # "scan ... duty ..." line in `esphome.sh logs`.
+  kp: 0.001
+  ki: 0.0001
+  kd: 0.01
+  # Measured on this motor: 87% -> 5.25-5.28 Hz (clean stream), 86% -> ~4.8 Hz.
+  # The plant is nonlinear (stiction), the old ~70% linear guess was wrong.
+  # Note 5.27 Hz is ~90% of the 115200-baud ceiling (~5.8 rotations/s) — if CRC
+  # errors climb or point counts drop, step back to 86%.
+  initial_duty: 0.86
+  web_port: 8080
+  scan_rate:
+    name: "LiDAR Scan Rate"
+  points:
+    name: "LiDAR Points"
+  nearest:
+    name: "Nearest Obstacle"
+  nearest_angle:
+    name: "Nearest Obstacle Angle"
 
 switch:
   - platform: gpio
@@ -64,6 +145,8 @@ switch:
     id: sw_bw_r
     interlock: [ sw_fw_r ]
   - platform: gpio
+    # GPIO1 (TXD) is a console pin — valid only with the UART log sink disabled
+    # (see logger above).
     pin: TXD
     name: "Move right forward"
     restore_mode: ALWAYS_OFF
@@ -96,6 +179,20 @@ switch:
       - switch.turn_off: sw_bw_r
       - switch.turn_off: sw_bw_l
 
+  # LiDAR motor control mode. OFF (default) = manual duty: the motor spins at
+  # whatever `initial_duty` is set to in the lidar block, and the "LiDAR Motor
+  # Speed" number drives it directly. ON = the PID tries to hold target_hz
+  # (currently unstable on this motor - see esp32-rc-car.md).
+  - platform: template
+    name: "LiDAR Motor PID"
+    id: lidar_pid_mode
+    restore_mode: ALWAYS_OFF
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(lidar_main).set_pid_enabled(true);'
+    turn_off_action:
+      - lambda: 'id(lidar_main).set_pid_enabled(false);'
+
 servo:
   - id: servo_l
     output: gpio_pwm_l
@@ -107,6 +204,11 @@ servo:
     min_level: 0%
     idle_level: 40%
     max_level: 100%
+  # S20F 180 deg: 500-2500us pulse -> 2.5%-12.5% duty @ 50 Hz; level 0 = 1500us = center
+  - id: steering_servo
+    output: steering_pwm
+    min_level: 2.5%
+    max_level: 12.5%
 
 number:
   - platform: template
@@ -117,7 +219,7 @@ number:
     max_value: 100
     step: 1
     optimistic: true
-    mode: box
+    mode: slider
     set_action:
       then:
         - servo.write:
@@ -131,12 +233,44 @@ number:
     max_value: 100
     step: 1
     optimistic: true
-    mode: box
+    mode: slider
     set_action:
       then:
         - servo.write:
             id: servo_l
             level: !lambda 'return x / 100.0;'
+  # Steering angle in degrees: -90 (left) .. 0 (center) .. 90 (right)
+  - platform: template
+    name: Steering
+    id: steering_angle
+    min_value: -90
+    max_value: 90
+    step: 1
+    initial_value: 0
+    restore_value: false
+    optimistic: true
+    mode: box
+    set_action:
+      then:
+        - servo.write:
+            id: steering_servo
+            level: !lambda 'return x / 90.0;'
+  # LiDAR motor duty, % — direct manual control (disables the PID when moved).
+  # At boot the motor sits at `initial_duty` from the lidar block; keep
+  # initial_value here in sync with it.
+  - platform: template
+    name: "LiDAR Motor Speed"
+    id: lidar_motor_speed
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 86
+    restore_value: false
+    optimistic: true
+    mode: slider
+    set_action:
+      then:
+        - lambda: 'id(lidar_main).set_manual_duty(x / 100.0f);'
 
 
 sensor:
