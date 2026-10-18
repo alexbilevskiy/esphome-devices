@@ -66,7 +66,7 @@ class PrecipLayer {
 
   // Rain accumulation CA: water depth per panel cell (0-255), double
   // buffered so every unit of water moves at most one cell per tick.
-  // 2 KB internal RAM total.
+  // 16 KB internal RAM total (2 x 8 KB at 128x64).
   std::unique_ptr<uint8_t[]> water_{};
   std::unique_ptr<uint8_t[]> water_next_{};
   bool rain_accumulation_{true};

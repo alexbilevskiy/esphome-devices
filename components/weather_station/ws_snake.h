@@ -13,10 +13,11 @@ namespace esphome::weather_station {
 static constexpr uint16_t SNAKE_NO_FOOD = 0xFFFF;
 
 // Snake BFS ring queue capacity (power of two — indexed with & mask). The
-// plain BFS pushes each cell at most once, so the live count is bounded by
-// the panel size; 16384 (2 x panel) leaves a wide margin. Overflow fails the
-// search into "no step" (a safety net — not reachable in practice).
-static constexpr size_t SNAKE_QUEUE_CAP = 16384;
+// queue only holds the live BFS wave layers: on an open 128x64 grid a layer
+// is at most ~min(w, h) cells and the 1-px snake body only splits waves
+// around itself, so 1024 leaves a wide margin. Overflow fails the search
+// into "no step" (a safety net — not reachable in practice).
+static constexpr size_t SNAKE_QUEUE_CAP = 1024;
 
 // Snake screensaver (Screensaver Mode = "snake"): placeholder snake on the
 // 1px panel grid. Each step runs a plain classic BFS from the food — the
@@ -79,10 +80,13 @@ class SnakeLayer {
   void spawn_food_();
   // Plain BFS from the food over the panel (4-neighborhood): the snake's own
   // body is the only obstacle (the tail included), the panel border is not
-  // generated. dist[v] = the shortest step count from the food to v; the
-  // first step is the head-neighbor with the minimal dist (ties: first in
-  // the fixed neighbor order). Returns false when no head-neighbor is
-  // reached — the head is sealed by its own body and the border.
+  // generated. No distance map: the search runs over a 1-bit visited map and
+  // records the BFS level of the first discovery of each head-neighbor —
+  // the first discovery level IS the shortest step count from the food, so
+  // the minimal level picks the same step a dist-map flood would; the first
+  // step is the head-neighbor with the minimal level (ties: first in the
+  // fixed neighbor order). Returns false when no head-neighbor is reached —
+  // the head is sealed by its own body and the border.
   bool bfs_step_(uint16_t head, uint16_t food, uint16_t &next);
   // Occupied by the snake body (O(1) via the occupancy bitmap)
   bool body_at_(uint16_t idx) const;
@@ -108,12 +112,14 @@ class SnakeLayer {
   // slot for the same duration
   uint32_t dead_until_ms_{0};
   char death_reason_[12]{"none"};
-  // BFS scratch: 1-bit body occupancy bitmap, the BFS ring queue and the
-  // distance map (2 bytes per cell). Allocated once in setup() and reused in
-  // place — no per-step allocations.
+  // BFS scratch: 1-bit body occupancy bitmap, 1-bit per-search visited map
+  // and the BFS ring queue (~4 KB at 128x64 total). Allocated once in
+  // setup() and reused in place — no per-step allocations. No distance map:
+  // the BFS records the first discovery level of each head-neighbor
+  // candidate instead (see bfs_step_ in ws_snake_ai.cpp).
   std::unique_ptr<uint8_t[]> occ_{};
+  std::unique_ptr<uint8_t[]> visited_{};  // cleared at the start of each BFS
   std::unique_ptr<uint16_t[]> queue_{};
-  std::unique_ptr<uint16_t[]> dist_{};  // steps from the food
   // Snake Color = "gray" = monochrome body gradient (SNAKE_GRAY_V at the
   // neck, falling to 60% toward the tail, head stays white); anything
   // else = the rainbow gradient

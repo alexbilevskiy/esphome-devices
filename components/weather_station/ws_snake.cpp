@@ -64,15 +64,15 @@ void SnakeLayer::setup(int w, int h, Panel *panel, StatusSink *sink) {
   this->bind(panel, sink);
   this->panel_w_ = w;
   this->panel_h_ = h;
-  // BFS scratch: 1-bit occupancy bitmap, the BFS ring queue and the distance
-  // map (2 bytes per cell). Only when the packed cell position fits uint16_t
-  // and never collides with the SNAKE_NO_FOOD sentinel
+  // BFS scratch: 1-bit occupancy bitmap, 1-bit per-search visited map and
+  // the BFS ring queue (~4 KB at 128x64). Only when the packed cell position
+  // fits uint16_t and never collides with the SNAKE_NO_FOOD sentinel
   // (y * panel_w + x < 0xFFFF)
   const size_t total_cells = (size_t) w * (size_t) h;
   if (total_cells < 0xFFFF) {
     this->occ_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
+    this->visited_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
     this->queue_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big(SNAKE_QUEUE_CAP * sizeof(uint16_t)));
-    this->dist_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big(total_cells * sizeof(uint16_t)));
     std::memset(this->occ_.get(), 0, (total_cells + 7) / 8);
   }
 }
