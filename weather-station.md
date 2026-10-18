@@ -68,20 +68,40 @@ The HUB75 display is configured with `update_interval: never` and `auto_clear_en
 │   └── (other unused fonts)
 ├── icons/
 │   └── (27 PNG icons, 8x8, Yandex weather icon set)
-└── components/
-    └── weather_station/
-        ├── __init__.py            # config schema + codegen
-        ├── weather_station.h      # facade WeatherStation (Component): public API, render orchestration
-        ├── weather_station.cpp    # facade: setup/loop/flush hooks, mode switch glue, status slot
-        ├── ws_core.h/.cpp         # shared types (Pixel, Particle, Ball, ...), helpers, Panel (bg snapshot + raw drawing)
-        ├── ws_screenshot.h/.cpp   # HTTP screenshot server: panel composite (bg snapshot + overlay) as PNG
-        ├── ws_sky.h/.cpp          # sun/moon arc (SkyLayer)
-        ├── ws_precip.h/.cpp       # precipitation particles + water CA (PrecipLayer)
-        ├── ws_balls.h/.cpp        # bouncing balls / breakout / pixel bounce (BallLayer)
-        ├── ws_destruction.h/.cpp  # breakout holes (DestructionTracker)
-        ├── ws_snake.h/.cpp        # snake screensaver (SnakeLayer): plain BFS placeholder, state, lifecycle, render, death/respawn
-        └── ws_snake_ai.cpp        # snake AI: the plain BFS search (same class, second TU)
+├── components/
+│   └── weather_station/
+│       ├── __init__.py            # config schema + codegen
+│       ├── weather_station.h      # facade WeatherStation (Component): public API, render orchestration
+│       ├── weather_station.cpp    # facade: setup/loop/flush hooks, mode switch glue, status slot
+│       ├── ws_core.h/.cpp         # shared types (Pixel, Particle, Ball, ...), helpers, Panel (bg snapshot + raw drawing)
+│       ├── ws_screenshot.h/.cpp   # HTTP screenshot server: panel composite (bg snapshot + overlay) as PNG
+│       ├── ws_sky.h/.cpp          # sun/moon arc (SkyLayer)
+│       ├── ws_precip.h/.cpp       # precipitation particles + water CA (PrecipLayer)
+│       ├── ws_balls.h/.cpp        # bouncing balls / breakout / pixel bounce (BallLayer)
+│       ├── ws_destruction.h/.cpp  # breakout holes (DestructionTracker)
+│       ├── ws_snake.h/.cpp        # snake screensaver (SnakeLayer): plain BFS placeholder, state, lifecycle, render, death/respawn
+│       └── ws_snake_ai.cpp        # snake AI: the plain BFS search (same class, second TU)
+└── sim/                           # host-side snake simulator (NOT part of the firmware build)
+    ├── Makefile                   # g++ -std=c++17; builds snake_sim from the real ws_* TUs
+    ├── esphome/                   # mock ESPHome headers (log.h, component.h, display.h) — the only seam
+    ├── png.h/.cpp                 # PNG codec for the device screenshot format (stored-deflate, filter None)
+    ├── env.h/.cpp                 # SnakeEnv: glyph map + snake/food state, text save/load
+    ├── parse.h/.cpp               # screenshot classification (exact RGB565 word matching)
+    └── sim_main.cpp               # CLI: capture / run / bench / synth / selftest
 ```
+
+### Host Simulator (sim/)
+
+A host-side debugging environment for the snake AI. It compiles the REAL component TUs (`ws_snake.cpp`, `ws_snake_ai.cpp`, `ws_core.cpp`) against mock ESPHome headers (`sim/esphome/` — the only seam: `ESP_LOG*` → stderr, `millis()` → virtual clock, `alloc_big` → malloc via the existing `USE_ESP32` guard, `display::Display` → a host framebuffer). No component logic is duplicated; the snake talks to the real `Panel`, loaded with the glyph map through the real `copy_snapshot()` — a future glyph-aware BFS will read `panel_->bg_word()` identically on device and in sim.
+
+Workflow:
+1. **Device**: set `Screensaver Mode` = `snake`, `Snake Color` = `sim`, no precipitation, normal brightness (not extra-dim). Breakout holes are fine (black = free).
+2. **`snake_sim capture --url http://<device>:8080/screenshot --out env.txt`** — fetches one screenshot (or `--frames 2` with a delay: the wall set becomes the union over frames, recovering glyphs the snake currently covers), classifies pixels by exact RGB565 word match (head 255,0,255 / body 180,0,180 / food 255,0,0 / dead 64,0,0; everything else non-black = glyph wall, EXCEPT the 1px border which is never a wall — the whole sky overlay lives on the perimeter and the snake never interacts with it, so no sky word heuristics at all; accepted side effect: border-touching glyph edge pixels are dropped), validates the body as a connected path from the head, saves the env, prints an ASCII dump. A death snapshot (dark-red body) is detected and reported.
+3. **`snake_sim run --env env.txt [--steps N] [--speed S] [--growth G] [--fresh]`** — injects the parsed state into the real `SnakeLayer` (a `SimSnake : SnakeLayer` shim writing the protected `body_`/`occ_`/`food_`; the component itself is untouched), steps it in virtual time (one `update()` per 20 ms virtual tick, matching the device's overlay cadence; the 15 s death hold passes instantly), logs every head move plus EAT/DEATH events, prints ASCII frames (`--ascii-every`), can dump the composite frame as a device-format PNG (`--dump-frame` — re-parseable by `capture --file`, which makes it a parser round-trip test). `--fresh` ignores the injected state and spawns a new random snake (authentic: the device spawns anywhere, ignoring glyphs).
+4. **`snake_sim bench --env env.txt --episodes K`** — random-spawn episodes on the captured glyph map; reports steps/eats averages, death reasons (wall/self). This is the baseline metric for AI improvements (the plain BFS mostly dies of `self`-seal).
+5. **`snake_sim selftest`** — synthetic env (seeded random walls + self-avoiding walk) → run → PNG round-trip → parser comparison (dimensions, food, body set, head, glyph map outside the snake). Deterministic under `SNAKE_SIM_SEED`.
+
+Known limitations (inherent to single-frame reconstruction): cells under the snake body are unknowable and stored as free (two-frame capture recovers most); the body's segment ORDER is a DFS guess — exact unless the path self-touches (the occupied cell set is always exact; a warning is printed); precipitation/water overlays would be classified as walls — capture without them; the death overlay text (rendered by the YAML layer into the custom-text widgets) shows up as glyph walls in a death snapshot.
 
 ## Display Layout (128x64)
 
@@ -299,7 +319,9 @@ Entities: `Screensaver Ball Count` (1-20, default 10), `Screensaver Speed` (2-60
 
 Placeholder snake (Screensaver Mode = `snake`; mutually exclusive with the ball modes, same select). Each step runs a plain classic BFS from the food — the snake's own body is the ONLY obstacle; UI glyphs are ignored and the snake crawls straight over the text. No gnawing, no widget collisions, no pathfinding around the UI. A step with no legal neighbor (the head sealed by its own body and the panel border) kills the snake: ESP_LOGI with score/best/deaths, a death hold (15 s, frozen dark-red body, death overlay text `score N, reason: <wall|self>` on the bottom widget via the status message slot), then an instant respawn. Score resets on respawn; best/deaths accumulate in RAM.
 
-Entities: `Snake Speed` (5-200 px/s, step 5, default 50, restored after reboot; above 50 px/s several steps run per 20ms render tick, capped at 8), `Snake Growth` (1-20, default 1, restored after reboot; one food adds N segments, applied one segment per step), `Snake Color` (`rainbow` / `gray`, restored after reboot, default `rainbow`), `Snake Death Reason` (HA text sensor: the reason of the last death — `wall` (panel border) / `self` (own body) — kept until the next death, `none` before the first one).
+Entities: `Snake Speed` (5-200 px/s, step 5, default 50, restored after reboot; above 50 px/s several steps run per 20ms render tick, capped at 8), `Snake Growth` (1-20, default 1, restored after reboot; one food adds N segments, applied one segment per step), `Snake Color` (`rainbow` / `gray` / `sim`, restored after reboot, default `rainbow`), `Snake Death Reason` (HA text sensor: the reason of the last death — `wall` (panel border) / `self` (own body) — kept until the next death, `none` before the first one).
+
+`Snake Color = sim`: flat magenta body (180,0,180) with a brighter magenta head (255,0,255) — RGB565 words unique on the whole panel (nothing in the glyph palette, icons, or sky overlay matches them). Used by the host simulator (`sim/`) to classify screenshots by exact word match; the rainbow/white head colors collide with the clock and icon pixels, so they are not parseable this way. Food stays red (255,0,0), the death-hold body dark red (64,0,0).
 
 Food is a red pixel on any cell not occupied by the body (glyphs ignored, the food is drawn on top of the UI). Erase goes through the standard background-snapshot restore. The status message slot itself is generic (not snake-specific): priority status message > "no connection" notice > Custom text.
 
@@ -442,7 +464,7 @@ All template sensors should have availability templates guarding against missing
 | Snake Speed | number (slider) | 5-200 px/s, default 50 (snake mode step rate) |
 | Snake Growth | number (slider) | Segments gained per eaten food, 1-20, default 1; applied one segment per step |
 | Snake Death Reason | text_sensor | Cause of the last death: `wall` (panel border) / `self` (own body); kept until the next death, `none` before the first one |
-| Snake Color | select | Body color scheme: `rainbow` (hue-drifting gradient, default) / `gray` (monochrome gradient) |
+| Snake Color | select | Body color scheme: `rainbow` (hue-drifting gradient, default) / `gray` (monochrome gradient) / `sim` (flat magenta + bright magenta head, for the host simulator) |
 | RGB Led | light (esp32_rmt_led_strip) | Onboard WS2812 LED |
 | Indicator TX | light (binary) | TX indicator LED |
 | Restart | button | Diagnostic restart |

@@ -120,10 +120,14 @@ class SnakeLayer {
   std::unique_ptr<uint8_t[]> occ_{};
   std::unique_ptr<uint8_t[]> visited_{};  // cleared at the start of each BFS
   std::unique_ptr<uint16_t[]> queue_{};
-  // Snake Color = "gray" = monochrome body gradient (SNAKE_GRAY_V at the
-  // neck, falling to 60% toward the tail, head stays white); anything
-  // else = the rainbow gradient
-  bool gray_{false};
+   // Snake Color = "gray" = monochrome body gradient (SNAKE_GRAY_V at the
+   // neck, falling to 60% toward the tail, head stays white); anything
+   // else = the rainbow gradient
+   bool gray_{false};
+   // Snake Color = "sim" = flat magenta body + brighter magenta head
+   // (SNAKE_SIM_BODY_V / 255): RGB565 words unique on the whole panel, the
+   // host-side simulator (sim/) classifies screenshots by exact word match
+   bool sim_{false};
 };
 
 }  // namespace esphome::weather_station

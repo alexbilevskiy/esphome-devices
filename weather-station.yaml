@@ -944,6 +944,7 @@ select:
     options:
       - "rainbow"
       - "gray"
+      - "sim"
     initial_option: "rainbow"
     restore_value: true
     optimistic: true

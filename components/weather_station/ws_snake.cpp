@@ -21,6 +21,13 @@ static const float SNAKE_DEAD_V = 0.25f;
 // (~108), the head stays white (1.0) in both color modes.
 static const float SNAKE_GRAY_V = 180.0f / 255.0f;
 
+// Snake Color = "sim": flat magenta body, brighter magenta head. The host-side
+// simulator (sim/) parses device screenshots by exact RGB565 word match —
+// rgb565(255,0,255) and rgb565(180,0,180) do not occur anywhere else on the
+// panel (glyph palette, icons, sky overlay), unlike the rainbow/white head
+// colors which collide with the clock and icon pixels.
+static const uint8_t SNAKE_SIM_BODY_V = 180;
+
 // HSV -> RGB888 (h in degrees [0, 360), s/v in [0, 1]); the s = 0 case
 // (snake head) falls out naturally: c = 0 -> r = g = b = v
 static void hsv_to_rgb(float h, float s, float v, uint8_t &r, uint8_t &g, uint8_t &b) {
@@ -110,9 +117,11 @@ void SnakeLayer::set_speed(float px_per_s) {
 
 void SnakeLayer::set_color(const std::string &v) {
   // "gray": monochrome body gradient (SNAKE_GRAY_V at the neck -> 60% at the
-  // tail, head stays white). Anything else ("rainbow" and unknown values)
-  // keeps the hue-drifting gradient.
+  // tail, head stays white). "sim": flat magenta classification colors for the
+  // host-side simulator. Anything else ("rainbow" and unknown values) keeps
+  // the hue-drifting gradient.
   this->gray_ = (v == "gray");
+  this->sim_ = (v == "sim");
 }
 
 void SnakeLayer::set_growth(int v) {
@@ -187,21 +196,28 @@ void SnakeLayer::update(std::vector<Pixel> &pixels) {
     // Gradient body: hue drifts +7 deg per step, segments fan out +60 deg
     // head to tail, saturation and value fall off toward the tail; the head
     // is plain white. Gray mode ("Snake Color" select): s = 0 makes
-    // hsv_to_rgb a pure grayscale with the same value falloff.
-    float t = (float) i / (float) n;
-    float hue = std::fmod(this->hue_ + t * 60.0f, 360.0f);
-    float sat = 1.0f - t * 0.4f;
-    float val = 1.0f - t * 0.4f;
-    if (this->gray_) {
-      sat = 0.0f;
-      val = SNAKE_GRAY_V * (1.0f - t * 0.4f);
-    }
-    if (i == 0) {
-      sat = 0.0f;
-      val = 1.0f;
-    }
+    // hsv_to_rgb a pure grayscale with the same value falloff. Sim mode:
+    // flat magenta body, brighter magenta head (classification colors).
     uint8_t r, g, b;
-    hsv_to_rgb(hue, sat, val, r, g, b);
+    if (this->sim_) {
+      r = (i == 0) ? 255 : SNAKE_SIM_BODY_V;
+      g = 0;
+      b = r;
+    } else {
+      float t = (float) i / (float) n;
+      float hue = std::fmod(this->hue_ + t * 60.0f, 360.0f);
+      float sat = 1.0f - t * 0.4f;
+      float val = 1.0f - t * 0.4f;
+      if (this->gray_) {
+        sat = 0.0f;
+        val = SNAKE_GRAY_V * (1.0f - t * 0.4f);
+      }
+      if (i == 0) {
+        sat = 0.0f;
+        val = 1.0f;
+      }
+      hsv_to_rgb(hue, sat, val, r, g, b);
+    }
     uint16_t pos = this->body_[i];
     pixels.push_back({(int16_t) (pos % w), (int16_t) (pos / w), r, g, b});
   }
