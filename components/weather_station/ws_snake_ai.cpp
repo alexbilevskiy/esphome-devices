@@ -3,32 +3,80 @@
 
 namespace esphome::weather_station {
 
-// --- SnakeLayer AI: the BFS search ------------------------------------------
+// --- SnakeLayer AI: terrain-aware steering -----------------------------------
 //
-// Plain classic BFS from the food (4-neighborhood): the snake's own body is
-// the only obstacle (the tail included), the panel border is not generated.
-// No distance map and no parents: the search runs over a 1-bit visited map
-// (1 KB at 128x64) and records the BFS level of the first discovery of each
-// head-neighbor candidate — a cell's first discovery level IS its shortest
-// step count from the food, so the minimal recorded level picks the same
-// step a dist-map flood would, including the fixed-order tie-break. Returns
-// false when no head-neighbor is reached — the head is sealed by its own
-// body and the border (the step dies).
+// The head steps toward the food across a panel where UI glyphs (non-zero
+// background words) are gnawable walls and the snake's own body is an
+// absolute wall. Three decision layers, in priority order:
 //
-// The ring queue holds only the live wave layers; overflow fails the search
-// into "no step" (a safety net — not reachable in practice). No glyph costs,
-// no transparent body, no early-exit tuning beyond stopping once every
-// candidate is ranked: the snake is a placeholder, UI glyphs are ignored
-// entirely. State/rendering live in ws_snake.cpp; this TU only decides
-// where to step.
-bool SnakeLayer::bfs_step_(uint16_t head, uint16_t food, uint16_t &next) {
-  if (this->visited_ == nullptr || this->queue_ == nullptr)
-    return false;
+// 1. Tier planner — path cost is the lexicographic pair (gnawed cells,
+//    steps): entering a free (black) cell costs 1, entering a glyph costs
+//    GNAW_COST (more than the longest possible pure walk, so any glyph-free
+//    path beats any path with gnaws and a smaller gnaw count always beats a
+//    larger one), the body and the border are impassable. The result: when a
+//    clean path exists the snake walks around the glyphs; when the terrain
+//    blocks it, it walks normally to the blocking wall and gnaws the minimal
+//    breach — never straight through while a detour exists. Implemented
+//    tier-by-tier (tier k = cells reachable with k gnawed cells): each tier
+//    is a plain BFS over free cells seeded with the glyph frontier collected
+//    by the previous tier; glyph neighbors of the flooded region become the
+//    next tier's seeds (a glyph seed acts as a flood source too, so multi-
+//    cell-thick walls cost one gnaw per cell). Cumulative 1-bit visited map,
+//    no distance map — the four head-neighbor candidates record their cost
+//    at first discovery (first discovery in the earliest tier IS the minimal
+//    cost; within a tier the step count carries the seed-level approximation
+//    — the seed's own walk level from the food is dropped, so among
+//    equal-gnaw paths the breach point can be a few steps off optimal; the
+//    gnaw count is exact). Seed list or ring queue overflow fails the search
+//    into the unwind fallback.
+//
+// 2. Tail-safety gate — a candidate is stepped on only if, after the move
+//    (the tail vacates unless the move eats or growth is pending), the new
+//    head can still reach the tail region through non-body cells (glyphs
+//    count as passable: they can be gnawed). This is what keeps the greedy
+//    per-step following from sealing the head inside its own coil; rejected
+//    candidates fall through to the next-best, then to unwinding.
+//
+// 3. Ring unwind — no safe path to the food means the snake coiled itself
+//    in: its own body, not the terrain, separates it from the food. It then
+//    takes the legal move with the largest reachable free area, tie-broken
+//    by the largest distance from the body centroid — the coil expands its
+//    radius every revolution until a path to the food opens up.
+//
+// All searches run on the shared scratch (visited_ 1-bit map + ring queue +
+// seed list), sequentially, with no per-step allocation. Floods from the
+// food / the body / the candidates use the same first-discovery trick as the
+// original plain-BFS implementation, so no parent map is needed anywhere.
+// State/rendering live in ws_snake.cpp; this TU only decides where to step.
+
+namespace {
+
+// Entering a glyph cell costs more than any glyph-free walk could (a pure
+// walk visits at most panel-cell-count - 1 = 8191 cells), which makes the
+// tier index dominate the step count in the packed cost.
+constexpr uint32_t GNAW_COST = 8192;
+constexpr uint32_t DIST_INF = 0xFFFFFFFFu;
+
+}  // namespace
+
+bool SnakeLayer::glyph_at_(uint16_t idx) const {
+  // A cell is terrain (gnawable wall) when the LVGL background snapshot is
+  // valid and carries a non-zero word there. Destroyed pixels (gnawed or
+  // breakout holes) hold 0 = free; before the first snapshot arrives the
+  // whole panel is treated as free terrain (boot-time placeholder behavior).
+  return this->panel_ != nullptr && this->panel_->bg_valid() && this->panel_->bg_word(idx) != 0;
+}
+
+SnakeLayer::Plan SnakeLayer::plan_step_(uint16_t head, uint16_t food, uint16_t &next) {
+  if (this->visited_ == nullptr || this->queue_ == nullptr || this->seeds_ == nullptr)
+    return Plan::None;
   const int w = this->panel_w_;
-  const int total = w * this->panel_h_;
+  const int h = this->panel_h_;
+  const int total = w * h;
   uint8_t *visited = this->visited_.get();
   uint16_t *queue = this->queue_.get();
-  std::memset(visited, 0, ((size_t) total + 7) / 8);
+  uint16_t *seeds = this->seeds_.get();
+  const size_t qmask = SNAKE_QUEUE_CAP - 1;
 
   static const int8_t DX[4] = {1, -1, 0, 0};
   static const int8_t DY[4] = {0, 0, 1, -1};
@@ -36,7 +84,234 @@ bool SnakeLayer::bfs_step_(uint16_t head, uint16_t food, uint16_t &next) {
   // Head-neighbor candidates in the fixed neighbor order; body and border
   // neighbors are not steps
   uint16_t cand[4];
-  uint16_t cand_level[4];
+  uint32_t cand_dist[4];
+  int ncand = 0;
+  const int hx = head % w;
+  const int hy = head / w;
+  for (int i = 0; i < 4; i++) {
+    int nx = hx + DX[i];
+    int ny = hy + DY[i];
+    if (nx < 0 || nx >= w || ny < 0 || ny >= h)
+      continue;
+    uint16_t nb = (uint16_t) (ny * w + nx);
+    if (this->body_at_(nb))
+      continue;
+    cand[ncand] = nb;
+    cand_dist[ncand] = DIST_INF;
+    ncand++;
+  }
+  if (ncand == 0)
+    return Plan::None;  // sealed by the border and the own body
+
+  // Candidate cost recording at first discovery (a cell matches at most one
+  // candidate — the candidates are distinct head neighbors)
+  auto record = [&](uint16_t cell, uint32_t dist) {
+    for (int c = 0; c < ncand; c++) {
+      if (cand[c] == cell && cand_dist[c] == DIST_INF) {
+        cand_dist[c] = dist;
+        return;
+      }
+    }
+  };
+
+  // Tier loop. Cumulative visited map — a cell flooded in an earlier
+  // (cheaper) tier is never revisited.
+  std::memset(visited, 0, ((size_t) total + 7) / 8);
+  size_t seeds_n = 0;
+  seeds[seeds_n++] = food;
+  set_bit(visited, (int) food, true);
+  uint32_t tier_base = 0;  // tier * GNAW_COST for the tier being flooded
+  int unranked = ncand;
+  bool overflow = false;
+  while (unranked > 0 && !overflow) {
+    // Seed the tier flood: the food at tier 0, the glyph frontier collected
+    // by the previous tier afterwards. Seeds flood at cost tier_base.
+    size_t qh = 0, qt = 0;
+    for (size_t i = 0; i < seeds_n; i++) {
+      if (qt - qh >= SNAKE_QUEUE_CAP) {
+        overflow = true;
+        break;
+      }
+      record(seeds[i], tier_base);
+      queue[qt & qmask] = seeds[i];
+      qt++;
+    }
+    seeds_n = 0;  // reused to collect the next tier's glyph seeds
+    uint32_t level = 0;
+    size_t level_end = qt;
+    while (qh != qt && unranked > 0) {
+      if (qh == level_end) {
+        level++;
+        level_end = qt;
+      }
+      uint16_t cur = queue[qh & qmask];
+      qh++;
+      int cx = cur % w;
+      int cy = cur / w;
+      for (int i = 0; i < 4 && unranked > 0; i++) {
+        int nx = cx + DX[i];
+        int ny = cy + DY[i];
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h)
+          continue;  // panel border is not generated
+        uint16_t nb = (uint16_t) (ny * w + nx);
+        if (test_bit(visited, (int) nb))
+          continue;  // visited (flooded in this or an earlier tier)
+        if (this->body_at_(nb))
+          continue;  // the snake's own body is an absolute wall
+        set_bit(visited, (int) nb, true);
+        if (nb == food || !this->glyph_at_(nb)) {
+          // Free cell: the flood continues through it
+          record(nb, tier_base + level + 1);
+          if (qt - qh >= SNAKE_QUEUE_CAP) {
+            overflow = true;
+            break;
+          }
+          queue[qt & qmask] = nb;
+          qt++;
+        } else {
+          // Glyph: the next tier's first gnaw step. Its own walk level is
+          // dropped here — the seed-level approximation (see the header);
+          // the gnaw count stays exact.
+          record(nb, tier_base + GNAW_COST);
+          if (seeds_n >= SNAKE_SEEDS_CAP) {
+            overflow = true;
+            break;
+          }
+          seeds[seeds_n++] = nb;
+        }
+      }
+    }
+    if (seeds_n == 0)
+      break;  // no deeper terrain to cross — unreached candidates stay INF
+    tier_base += GNAW_COST;
+  }
+
+  // Try the candidates in cost order (ties: fixed neighbor order, matches
+  // the original plain BFS); the first one that passes the tail-safety gate
+  // wins
+  int order[4] = {0, 1, 2, 3};
+  for (int a = 0; a < ncand; a++) {
+    for (int b = a + 1; b < ncand; b++) {
+      if (cand_dist[order[b]] < cand_dist[order[a]]) {
+        int t = order[a];
+        order[a] = order[b];
+        order[b] = t;
+      }
+    }
+  }
+  for (int i = 0; i < ncand; i++) {
+    if (cand_dist[order[i]] == DIST_INF)
+      break;  // the rest are unreachable from the food
+    if (this->step_safe_(cand[order[i]])) {
+      next = cand[order[i]];
+      return Plan::Step;
+    }
+  }
+
+  // No safe path to the food — the snake coiled itself in: unwind
+  if (this->unwind_step_(head, next))
+    return Plan::Unwind;
+  return Plan::None;
+}
+
+bool SnakeLayer::step_safe_(uint16_t next) const {
+  if (this->visited_ == nullptr || this->queue_ == nullptr || this->body_.empty())
+    return false;
+  const int w = this->panel_w_;
+  const int total = w * this->panel_h_;
+  uint8_t *visited = this->visited_.get();
+  uint16_t *queue = this->queue_.get();
+  const size_t qmask = SNAKE_QUEUE_CAP - 1;
+
+  static const int8_t DX[4] = {1, -1, 0, 0};
+  static const int8_t DY[4] = {0, 0, 1, -1};
+
+  // Body after the move: `next` becomes body; the tail vacates unless this
+  // move eats (the growth applies on the following steps) or growth is
+  // pending
+  const uint16_t tail = this->body_.back();
+  const bool eat = (next == (uint16_t) this->food_);
+  const bool tail_pops = !eat && this->growth_pending_ == 0;
+  auto blocked = [&](uint16_t n) {
+    if (n == next)
+      return true;  // the new head position
+    if (!this->body_at_(n))
+      return false;
+    return !(tail_pops && n == tail);  // the vacated tail cell is free
+  };
+
+  // Target: the vacated tail cell, or — when the tail stays this step — any
+  // cell adjacent to the tail (the snake can trail it once growth runs out)
+  uint16_t target = 0xFFFF;
+  bool found_target = false;
+  const int tx = tail % w;
+  const int ty = tail / w;
+  if (tail_pops) {
+    target = tail;
+    found_target = true;
+  } else {
+    for (int i = 0; i < 4 && !found_target; i++) {
+      int nx = tx + DX[i];
+      int ny = ty + DY[i];
+      if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
+        continue;
+      uint16_t nb = (uint16_t) (ny * w + nx);
+      if (!blocked(nb)) {
+        target = nb;
+        found_target = true;
+      }
+    }
+  }
+  if (!found_target)
+    return false;  // the tail is entombed by its own body either way
+
+  // Flood from the new head position over the post-move passable cells
+  std::memset(visited, 0, ((size_t) total + 7) / 8);
+  size_t qh = 0, qt = 0;
+  set_bit(visited, (int) next, true);
+  queue[qt & qmask] = next;
+  qt++;
+  while (qh != qt) {
+    uint16_t cur = queue[qh & qmask];
+    qh++;
+    if (cur == target)
+      return true;  // the tail region stays reachable
+    int cx = cur % w;
+    int cy = cur / w;
+    for (int i = 0; i < 4; i++) {
+      int nx = cx + DX[i];
+      int ny = cy + DY[i];
+      if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
+        continue;
+      uint16_t nb = (uint16_t) (ny * w + nx);
+      if (test_bit(visited, (int) nb))
+        continue;
+      if (blocked(nb))
+        continue;
+      set_bit(visited, (int) nb, true);
+      if (qt - qh >= SNAKE_QUEUE_CAP)
+        return false;  // ring full — treat as unsafe (safety net)
+      queue[qt & qmask] = nb;
+      qt++;
+    }
+  }
+  return false;  // the move seals the head off from the tail region
+}
+
+bool SnakeLayer::unwind_step_(uint16_t head, uint16_t &next) const {
+  if (this->visited_ == nullptr || this->queue_ == nullptr)
+    return false;
+  const int w = this->panel_w_;
+  const int total = w * this->panel_h_;
+  uint8_t *visited = this->visited_.get();
+  uint16_t *queue = this->queue_.get();
+  const size_t qmask = SNAKE_QUEUE_CAP - 1;
+
+  static const int8_t DX[4] = {1, -1, 0, 0};
+  static const int8_t DY[4] = {0, 0, 1, -1};
+
+  // Legal head neighbors in the fixed order
+  uint16_t cand[4];
   int ncand = 0;
   const int hx = head % w;
   const int hy = head / w;
@@ -48,79 +323,88 @@ bool SnakeLayer::bfs_step_(uint16_t head, uint16_t food, uint16_t &next) {
     uint16_t nb = (uint16_t) (ny * w + nx);
     if (this->body_at_(nb))
       continue;
-    cand[ncand] = nb;
-    cand_level[ncand] = 0xFFFF;  // unreached
-    ncand++;
+    cand[ncand++] = nb;
   }
   if (ncand == 0)
-    return false;  // sealed by the border and the own body
+    return false;  // sealed — the caller dies
 
-  // The food can be a head-neighbor itself: level 0, never "discovered" by
-  // the flood (it is the seed)
-  int recorded = 0;
-  for (int c = 0; c < ncand; c++) {
-    if (cand[c] == food) {
-      cand_level[c] = 0;
-      recorded++;
-    }
+  // 1) Reachable free area per candidate (the coil-escape heuristic: head
+  //    for the largest open space). Occupancy after the move; glyphs are
+  //    passable (gnawable) — the area measures how badly the candidate is
+  //    enclosed by the snake's own body, which is the only thing that can
+  //    kill during unwind.
+  const uint16_t tail = this->body_.back();
+  const int bcx = (int) this->body_.size();  // centroid divisor (cell count)
+  uint64_t sx = 0, sy = 0;
+  for (uint16_t pos : this->body_) {
+    sx += pos % w;
+    sy += pos / w;
   }
+  const int centroid_x = (int) (sx / bcx);
+  const int centroid_y = (int) (sy / bcx);
 
-  // Plain BFS from the food: each cell is pushed at most once. The first
-  // discovery level of each candidate is its shortest step count from the
-  // food; the flood stops as soon as every candidate is ranked.
-  size_t qh = 0, qt = 0;
-  set_bit(visited, (int) food, true);
-  queue[qt & (SNAKE_QUEUE_CAP - 1)] = food;
-  qt++;
-  uint16_t level = 0;     // BFS level of the cell being expanded
-  size_t level_end = qt;  // queue index up to which `level` extends
-  while (qh != qt && recorded < ncand) {
-    if (qh == level_end) {
-      level++;
-      level_end = qt;
-    }
-    uint16_t cur = queue[qh & (SNAKE_QUEUE_CAP - 1)];
-    qh++;
-    int cx = cur % w;
-    int cy = cur / w;
-    for (int i = 0; i < 4 && recorded < ncand; i++) {
-      int nx = cx + DX[i];
-      int ny = cy + DY[i];
-      if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
-        continue;  // panel border is not generated
-      uint16_t nb = (uint16_t) (ny * w + nx);
-      if (test_bit(visited, (int) nb))
-        continue;  // visited
-      if (this->body_at_(nb))
-        continue;  // the snake's own body is a wall
-      set_bit(visited, (int) nb, true);
-      for (int c = 0; c < ncand; c++) {
-        if (cand[c] == nb && cand_level[c] == 0xFFFF) {
-          cand_level[c] = (uint16_t) (level + 1);
-          recorded++;
-        }
+  uint32_t cand_area[4] = {0, 0, 0, 0};
+  for (int c = 0; c < ncand; c++) {
+    const bool tail_pops =
+        (cand[c] != (uint16_t) this->food_) && this->growth_pending_ == 0;
+    auto blocked = [&](uint16_t n) {
+      if (n == cand[c])
+        return true;
+      if (!this->body_at_(n))
+        return false;
+      return !(tail_pops && n == tail);
+    };
+    std::memset(visited, 0, ((size_t) total + 7) / 8);
+    size_t qh = 0, qt = 0;
+    set_bit(visited, (int) cand[c], true);
+    queue[qt & qmask] = cand[c];
+    qt++;
+    uint32_t area = 0;
+    while (qh != qt) {
+      uint16_t cur = queue[qh & qmask];
+      qh++;
+      area++;
+      int cx = cur % w;
+      int cy = cur / w;
+      for (int i = 0; i < 4; i++) {
+        int nx = cx + DX[i];
+        int ny = cy + DY[i];
+        if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
+          continue;
+        uint16_t nb = (uint16_t) (ny * w + nx);
+        if (test_bit(visited, (int) nb))
+          continue;
+        if (blocked(nb))
+          continue;
+        set_bit(visited, (int) nb, true);
+        if (qt - qh >= SNAKE_QUEUE_CAP)
+          break;  // ring full — the count is truncated (still comparable)
+        queue[qt & qmask] = nb;
+        qt++;
       }
-      if (qt - qh >= SNAKE_QUEUE_CAP)
-        return false;  // ring full — treat as no step (safety net)
-      queue[qt & (SNAKE_QUEUE_CAP - 1)] = nb;
-      qt++;
     }
+    cand_area[c] = area;
   }
 
-  // First step: the candidate with the minimal level (the earliest in the
-  // fixed neighbor order wins ties, deterministic)
-  uint16_t best = 0xFFFF;
-  bool found = false;
+  // 2) Distance from the body centroid per candidate (tie-break): the
+  //    outward drift that expands the coil radius every revolution
+  uint32_t cand_out[4];
   for (int c = 0; c < ncand; c++) {
-    if (cand_level[c] == 0xFFFF)
-      continue;  // not reached (sealed region)
-    if (!found || cand_level[c] < best) {
-      best = cand_level[c];
-      next = cand[c];
-      found = true;
+    int dx = (int) (cand[c] % w) - centroid_x;
+    int dy = (int) (cand[c] / w) - centroid_y;
+    cand_out[c] = (uint32_t) (dx * dx + dy * dy);
+  }
+
+  // 3) Pick: max area, tie max outward distance, tie fixed neighbor order
+  int best = 0;
+  for (int c = 1; c < ncand; c++) {
+    if (cand_area[c] > cand_area[best] ||
+        (cand_area[c] == cand_area[best] && cand_out[c] > cand_out[best])) {
+      best = c;
     }
   }
-  return found;
+  next = cand[best];
+  return true;
 }
 
 }  // namespace esphome::weather_station

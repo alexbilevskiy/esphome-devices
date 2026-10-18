@@ -125,7 +125,7 @@ inline void set_bit(uint8_t *bits, int idx, bool value) {
     bits[idx >> 3] &= (uint8_t) ~(1u << (idx & 7));
 }
 
-// Large scratch buffers (background snapshot, water CA, snake BFS scratch,
+// Large scratch buffers (background snapshot, water CA, snake AI scratch,
 // the frame-liveness bitmap) prefer PSRAM when it is available: the internal heap
 // on this device is nearly exhausted by the LVGL draw buffer + HUB75 DMA
 // framebuffer + WiFi stacks, and every new internal allocation tips it over

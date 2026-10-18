@@ -1,4 +1,5 @@
 #include "ws_snake.h"
+#include "ws_destruction.h"
 #include "esphome/core/log.h"
 #include <cmath>
 #include <cstdio>
@@ -67,19 +68,21 @@ void SnakeLayer::bind(Panel *panel, StatusSink *sink) {
   this->sink_ = sink;
 }
 
-void SnakeLayer::setup(int w, int h, Panel *panel, StatusSink *sink) {
+void SnakeLayer::setup(int w, int h, Panel *panel, StatusSink *sink, DestructionTracker *destruct) {
   this->bind(panel, sink);
+  this->destruct_ = destruct;
   this->panel_w_ = w;
   this->panel_h_ = h;
-  // BFS scratch: 1-bit occupancy bitmap, 1-bit per-search visited map and
-  // the BFS ring queue (~4 KB at 128x64). Only when the packed cell position
-  // fits uint16_t and never collides with the SNAKE_NO_FOOD sentinel
-  // (y * panel_w + x < 0xFFFF)
+  // AI scratch: 1-bit occupancy bitmap, 1-bit per-search visited map, the
+  // BFS ring queue and the tier-planner glyph seed list (~8 KB at 128x64).
+  // Only when the packed cell position fits uint16_t and never collides with
+  // the SNAKE_NO_FOOD sentinel (y * panel_w + x < 0xFFFF)
   const size_t total_cells = (size_t) w * (size_t) h;
   if (total_cells < 0xFFFF) {
     this->occ_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
     this->visited_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
     this->queue_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big(SNAKE_QUEUE_CAP * sizeof(uint16_t)));
+    this->seeds_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big(SNAKE_SEEDS_CAP * sizeof(uint16_t)));
     std::memset(this->occ_.get(), 0, (total_cells + 7) / 8);
   }
 }
@@ -140,6 +143,9 @@ bool SnakeLayer::body_at_(uint16_t idx) const {
 void SnakeLayer::update(std::vector<Pixel> &pixels) {
   if (!this->active_ || this->occ_ == nullptr)
     return;
+  // Expire healed gnaw holes (same cadence as BallLayer's breakout holes)
+  if (this->destruct_ != nullptr)
+    this->destruct_->heal_destroyed(millis());
   if (this->body_.empty()) {
     this->reset_();
     if (this->body_.empty())
@@ -223,13 +229,16 @@ void SnakeLayer::update(std::vector<Pixel> &pixels) {
   }
 }
 
-// One step: BFS picks the next cell, the body moves. Returns false if the
-// snake died (already reset by die_).
+// One step: the AI picks the next cell (tier planner + safety gate, or the
+// unwind fallback), the body moves. Returns false if the snake died (already
+// reset by die_).
 bool SnakeLayer::step_once_() {
   const int w = this->panel_w_;
   uint16_t head = this->body_[0];
   uint16_t next;
-  if (this->food_ == SNAKE_NO_FOOD || !this->bfs_step_(head, this->food_, next)) {
+  Plan plan =
+      (this->food_ == SNAKE_NO_FOOD) ? Plan::None : this->plan_step_(head, this->food_, next);
+  if (plan == Plan::None) {
     // No legal step: the head is sealed by its own body and the panel
     // border. Classify the death cause: own body vs border-only.
     bool self = false;
@@ -250,6 +259,13 @@ bool SnakeLayer::step_once_() {
     this->die_(self ? "self" : "wall");
     return false;
   }
+
+  // Gnawing: stepping onto terrain destroys that glyph pixel through the
+  // shared destruction tracker (bg word zeroed before the head moves in, so
+  // every erase/restore path and the AI itself see the hole from now on;
+  // healed after Screensaver Heal Time like breakout holes)
+  if (this->destruct_ != nullptr && this->glyph_at_(next))
+    this->destruct_->destroy_area(next % w, next / w, next % w, next / w);
 
   this->body_.insert(this->body_.begin(), next);
   set_bit(this->occ_.get(), (int) next, true);
@@ -297,9 +313,17 @@ void SnakeLayer::reset_() {
     return;
   std::memset(this->occ_.get(), 0, ((size_t) total + 7) / 8);
 
-  // The body is empty at this point (glyphs are ignored), so any cell goes —
-  // spawn the head at a random one
+  // The body is empty at this point, so any cell goes — prefer a black one
+  // (a glyph under the freshly spawned head would look dirty); before the
+  // first background snapshot every cell reads as black anyway
   uint16_t head = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+  for (int i = 0; i < 1000; i++) {
+    uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+    if (!this->glyph_at_(idx)) {
+      head = idx;
+      break;
+    }
+  }
   this->body_.push_back(head);
   set_bit(this->occ_.get(), (int) head, true);
   this->spawn_food_();
@@ -307,8 +331,17 @@ void SnakeLayer::reset_() {
 
 void SnakeLayer::spawn_food_() {
   const int w = this->panel_w_;
-  // Any cell not occupied by the body goes — glyphs are ignored, the food is
-  // drawn on top of the UI
+  // Black cells only (bg word == 0): never on glyphs — inside letter cavities
+  // is fine (those cells are black). Fallback to any non-body cell when the
+  // body covers every black cell (degenerate); the AI can still gnaw its way
+  // to glyph-placed food
+  for (int i = 0; i < 1000; i++) {
+    uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+    if (!this->body_at_(idx) && !this->glyph_at_(idx)) {
+      this->food_ = idx;
+      return;
+    }
+  }
   for (int i = 0; i < 1000; i++) {
     uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
     if (!this->body_at_(idx)) {

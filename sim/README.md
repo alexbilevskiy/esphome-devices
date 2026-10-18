@@ -1,12 +1,15 @@
 # snake_sim — host-side snake simulator
 
 Runs the REAL weather_station snake code (`ws_snake.cpp`, `ws_snake_ai.cpp`,
-`ws_core.cpp` from `../components/weather_station/`) on the host against mock
-ESPHome headers (`esphome/` in this dir — the only seam: `ESP_LOG*` → stderr,
-`millis()` → virtual clock, `alloc_big` → malloc, `display::Display` → host
-framebuffer). No component logic is duplicated. The snake talks to the real
-`Panel` loaded with the glyph map via the real `copy_snapshot()`, so a future
-glyph-aware AI reads `panel_->bg_word()` identically on device and in sim.
+`ws_core.cpp`, `ws_destruction.cpp` from `../components/weather_station/`) on
+the host against mock ESPHome headers (`esphome/` in this dir — the only seam:
+`ESP_LOG*` → stderr, `millis()` → virtual clock, `alloc_big` → malloc,
+`display::Display` → host framebuffer). No component logic is duplicated. The
+snake talks to the real `Panel` loaded with the glyph map via the real
+`copy_snapshot()`, so the glyph-aware AI reads `panel_->bg_word()` identically
+on device and in sim; gnawed holes behave identically too — a real
+`DestructionTracker` heals them in virtual time, and run/bench frames plus
+ASCII dumps composite the LIVE panel words so the holes show.
 
 ## Build
 
@@ -18,7 +21,8 @@ glyph-aware AI reads `panel_->bg_word()` identically on device and in sim.
 - `Snake Color` = `sim` (flat magenta body + bright magenta head — unique
   RGB565 words; rainbow/gray are NOT parseable, colors collide with glyphs)
 - No precipitation/water overlays (their pixels would count as walls)
-- Normal brightness (not extra-dim); breakout holes are fine (black = free)
+- Normal brightness (not extra-dim); breakout/snake-gnaw holes are fine
+  (black = free)
 
 Classification note: NO sky heuristics at all — the 1px panel border is never
 a wall (the whole sky overlay — sun, moon, horizon markers — lives on the
@@ -68,12 +72,22 @@ Determinism: `SNAKE_SIM_SEED=<n>` fixes `std::rand` (default: time). Same seed
 ## Output interpretation
 
 - `run`: `EAT` lines track score/length/new food; `DEATH (wall|self)` prints
-  the frozen-board ASCII. Deaths by `self` = the BFS got the snake sealed —
-  the main weakness to fix.
+  the frozen-board ASCII. Deaths by `self` = the AI got the snake sealed —
+  with the terrain-aware AI (glyph avoidance, minimal-breach gnawing,
+  tail-safety gate, ring unwind) this should stay at 0; on the historical
+  plain-BFS placeholder it was the main weakness (263/300 bench deaths).
+- Gnawed glyphs: the snake destroys pixels it crawls through when terrain
+  blocks the path (minimal breach — watch `walls:` counts drop between a
+  `capture` of the pristine panel and the run's `--dump-frame`); holes heal
+  in virtual time (10 s default, like the device).
 - `capture` warnings: `body path self-touches` — the segment ORDER is a DFS
   guess (tail approximate), the occupied cell set is always exact.
 - Virtual time: one render tick = 20 ms (the device's overlay cadence); the
   15 s death hold passes instantly; step pacing is the real component's.
+- Bench cost: every tick does the full AI search + a frame composite, and
+  episodes no longer die early — a 300-episode × 20000-step run takes
+  minutes. Scale `--episodes`/`--max-steps` down (e.g. 100 × 5000) for quick
+  iterations.
 
 ## Limitations (single-frame reconstruction)
 

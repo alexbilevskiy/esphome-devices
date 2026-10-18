@@ -20,6 +20,7 @@
 #include "parse.h"
 #include "png.h"
 
+#include "ws_destruction.h"
 #include "ws_snake.h"
 
 #include <algorithm>
@@ -116,32 +117,44 @@ std::vector<uint8_t> words_to_bytes(const std::vector<uint16_t> &words) {
   return bytes;
 }
 
+// Live panel background words (the glyph map with destroyed/gnawed holes
+// zeroed) — sim frames must show the holes the same way the device does
+std::vector<uint16_t> live_words(const esphome::weather_station::Panel &panel) {
+  const size_t n = (size_t) panel.width() * (size_t) panel.height();
+  std::vector<uint16_t> out(n);
+  for (size_t i = 0; i < n; i++)
+    out[i] = panel.bg_word(i);
+  return out;
+}
+
 // Device-format composite: glyph map + overlay pixels (last write wins,
 // same as the render loop / screenshot encoder)
-std::vector<uint16_t> composite(const SnakeEnv &env, const std::vector<Pixel> &pixels) {
-  std::vector<uint16_t> frame = env.bg;
+std::vector<uint16_t> composite(const std::vector<uint16_t> &bg, const std::vector<Pixel> &pixels,
+                                int w, int h) {
+  std::vector<uint16_t> frame = bg;
   for (const Pixel &p : pixels) {
-    if (p.x < 0 || p.x >= env.w || p.y < 0 || p.y >= env.h)
+    if (p.x < 0 || p.x >= w || p.y < 0 || p.y >= h)
       continue;
-    frame[(size_t) p.y * env.w + p.x] = rgb888_to_rgb565(p.r, p.g, p.b);
+    frame[(size_t) p.y * w + p.x] = rgb888_to_rgb565(p.r, p.g, p.b);
   }
   return frame;
 }
 
 // ASCII view: '.' free, '#' glyph, 'F' food, 'o' body, 'H' head, 'x' dead
-std::string ascii(const SnakeEnv &env, const std::vector<uint16_t> &body, uint16_t food) {
+std::string ascii(const std::vector<uint16_t> &bg, const std::vector<uint16_t> &body, uint16_t food,
+                  int w, int h) {
   std::string out;
-  out.reserve((size_t) (env.w + 1) * env.h);
-  std::vector<char> grid((size_t) env.w * env.h, '.');
-  for (int i = 0; i < env.w * env.h; i++)
-    if (env.bg[i] != 0)
+  out.reserve((size_t) (w + 1) * h);
+  std::vector<char> grid((size_t) w * h, '.');
+  for (size_t i = 0; i < grid.size(); i++)
+    if (bg[i] != 0)
       grid[i] = '#';
   if (food != NO_FOOD)
     grid[food] = 'F';
   for (size_t i = 0; i < body.size(); i++)
     grid[body[i]] = (i == 0) ? 'H' : 'o';
-  for (int y = 0; y < env.h; y++) {
-    out.append(grid.begin() + (size_t) y * env.w, grid.begin() + (size_t) (y + 1) * env.w);
+  for (int y = 0; y < h; y++) {
+    out.append(grid.begin() + (size_t) y * w, grid.begin() + (size_t) (y + 1) * w);
     out.push_back('\n');
   }
   return out;
@@ -215,9 +228,11 @@ struct RunStats {
 };
 
 // One render tick: advance the virtual clock, call the real update(),
-// composite the frame. Returns the frame (and stats deltas via pointers).
-std::vector<uint16_t> tick(SimSnake &snake, const SnakeEnv &env, RunStats &st, uint16_t prev_head,
-                           uint16_t &head_out) {
+// composite the frame (glyph map from the LIVE panel — gnawed holes show).
+// Returns the frame (and stats deltas via pointers).
+std::vector<uint16_t> tick(SimSnake &snake, const SnakeEnv &env,
+                           const esphome::weather_station::Panel &panel, RunStats &st,
+                           uint16_t prev_head, uint16_t &head_out) {
   esphome::g_virtual_ms += 20;
   std::vector<Pixel> pixels;
   snake.update(pixels);
@@ -228,7 +243,7 @@ std::vector<uint16_t> tick(SimSnake &snake, const SnakeEnv &env, RunStats &st, u
   st.last_reason = snake.reason();
   head_out = snake.body().empty() ? prev_head : snake.body()[0];
   (void) before;
-  return composite(env, pixels);
+  return composite(live_words(panel), pixels, env.w, env.h);
 }
 
 int cmd_capture(const std::vector<std::string> &args) {
@@ -294,7 +309,7 @@ int cmd_capture(const std::vector<std::string> &args) {
   if (!pr.ordering_exact)
     std::printf("warning: body path self-touches — segment ORDER is approximate (the occupied "
                 "cell set is exact); tail may differ from the device\n");
-  std::printf("%s", ascii(pr.env, pr.env.body, pr.env.food).c_str());
+  std::printf("%s", ascii(pr.env.bg, pr.env.body, pr.env.food, pr.env.w, pr.env.h).c_str());
   return 0;
 }
 
@@ -336,17 +351,22 @@ int cmd_run(const std::vector<std::string> &args) {
   if (!env.load(env_path, &err))
     die("run: " + err);
 
-  // Real Panel with the real snapshot machinery, loaded with the glyph map
+  // Real Panel with the real snapshot machinery, loaded with the glyph map;
+  // a real DestructionTracker so gnawed holes behave exactly like on the
+  // device (heal per the default Screensaver Heal Time)
   esphome::weather_station::Panel panel;
   panel.set_size(env.w, env.h);
   panel.init();
   std::vector<uint8_t> bg_bytes = words_to_bytes(env.bg);
   if (!panel.copy_snapshot(bg_bytes.data(), (uint32_t) env.w * 2, (uint32_t) env.w, (uint32_t) env.h))
     die("run: copy_snapshot rejected the glyph map");
+  esphome::weather_station::DestructionTracker destruct;
+  destruct.setup(env.w, env.h, &panel);
+  destruct.set_heal_time(10.0f);
 
   SimStatus sink;
   SimSnake snake;
-  snake.setup(env.w, env.h, &panel, &sink);
+  snake.setup(env.w, env.h, &panel, &sink, &destruct);
   snake.set_active(true);
   snake.set_speed((float) speed);
   snake.set_growth(growth);
@@ -387,8 +407,8 @@ int cmd_run(const std::vector<std::string> &args) {
         die("run: --food expects X,Y within the panel (0..127,0..63)");
       food = (uint16_t) (fy * env.w + fx);
       if (env.bg[food] != 0)
-        std::printf("note: food %d,%d is on a glyph — fine for scripted runs (glyph-aware food "
-                    "placement will reject it later)\n",
+        std::printf("note: food %d,%d is on a glyph — fine for scripted runs (the snake will gnaw "
+                    "through to it; device food spawns never land on glyphs)\n",
                     fx, fy);
       if (std::find(body.begin(), body.end(), food) != body.end())
         std::printf("note: food %d,%d is under the body — the BFS never steps onto body cells, "
@@ -423,18 +443,19 @@ int cmd_run(const std::vector<std::string> &args) {
   std::printf("start: head=%s len=%zu food=%s\n", xy(prev_head, env.w).c_str(), prev_len,
               snake.food() != NO_FOOD ? xy(snake.food(), env.w).c_str() : "-");
   std::vector<uint16_t> frame;
-  for (int t = 0; t < steps; t++) {
-    uint16_t head_out;
-    frame = tick(snake, env, st, prev_head, head_out);
-    bool moved = head_out != prev_head;
-    prev_head = head_out;
-    if (snake.deaths() > 0 && st.last_reason != "none" && !sink.text.empty()) {
-      // first tick of a death hold: the status slot carries the overlay text
-      std::printf("tick %d: DEATH (%s), score=%d, best=%d, steps=%d\n", t, st.last_reason.c_str(),
-                  snake.score(), snake.best(), st.steps);
-      std::printf("%s", ascii(env, snake.body(), snake.food()).c_str());
-      break;
-    }
+    for (int t = 0; t < steps; t++) {
+      uint16_t head_out;
+      frame = tick(snake, env, panel, st, prev_head, head_out);
+      bool moved = head_out != prev_head;
+      prev_head = head_out;
+      if (snake.deaths() > 0 && st.last_reason != "none" && !sink.text.empty()) {
+        // first tick of a death hold: the status slot carries the overlay text
+        std::printf("tick %d: DEATH (%s), score=%d, best=%d, steps=%d\n", t, st.last_reason.c_str(),
+                    snake.score(), snake.best(), st.steps);
+        std::printf("%s",
+                    ascii(live_words(panel), snake.body(), snake.food(), env.w, env.h).c_str());
+        break;
+      }
     if (snake.score() != prev_score) {
       prev_score = snake.score();
       prev_len = snake.body().size();
@@ -446,7 +467,8 @@ int cmd_run(const std::vector<std::string> &args) {
                   snake.food() != NO_FOOD ? xy(snake.food(), env.w).c_str() : "-", snake.score());
     }
     if (ascii_every > 0 && (t + 1) % ascii_every == 0)
-      std::printf("tick %d:\n%s", t, ascii(env, snake.body(), snake.food()).c_str());
+      std::printf("tick %d:\n%s", t,
+                  ascii(live_words(panel), snake.body(), snake.food(), env.w, env.h).c_str());
   }
 
   std::printf("done: steps=%d eats=%d deaths=%d reason=%s score=%d best=%d\n", st.steps, st.eats,
@@ -488,10 +510,13 @@ int cmd_bench(const std::vector<std::string> &args) {
   panel.init();
   std::vector<uint8_t> bg_bytes = words_to_bytes(env.bg);
   panel.copy_snapshot(bg_bytes.data(), (uint32_t) env.w * 2, (uint32_t) env.w, (uint32_t) env.h);
+  esphome::weather_station::DestructionTracker destruct;
+  destruct.setup(env.w, env.h, &panel);
+  destruct.set_heal_time(10.0f);
 
   SimStatus sink;
   SimSnake snake;
-  snake.setup(env.w, env.h, &panel, &sink);
+  snake.setup(env.w, env.h, &panel, &sink, &destruct);
   snake.set_speed((float) speed);
   snake.set_growth(growth);
   snake.set_color("sim");
@@ -509,7 +534,7 @@ int cmd_bench(const std::vector<std::string> &args) {
     int deaths_before = snake.deaths();
     for (int t = 0; t < max_steps; t++) {
       uint16_t head_out;
-      frame = tick(snake, env, st, prev_head, head_out);
+      frame = tick(snake, env, panel, st, prev_head, head_out);
       if (t == 0 || head_out != prev_head)
         ep_steps++;
       prev_head = head_out;
@@ -599,10 +624,13 @@ int cmd_selftest(const std::vector<std::string> &args) {
   panel.init();
   std::vector<uint8_t> bg_bytes = words_to_bytes(env.bg);
   panel.copy_snapshot(bg_bytes.data(), (uint32_t) env.w * 2, (uint32_t) env.w, (uint32_t) env.h);
+  esphome::weather_station::DestructionTracker destruct;
+  destruct.setup(env.w, env.h, &panel);
+  destruct.set_heal_time(10.0f);
 
   SimStatus sink;
   SimSnake snake;
-  snake.setup(env.w, env.h, &panel, &sink);
+  snake.setup(env.w, env.h, &panel, &sink, &destruct);
   snake.set_active(true);
   snake.set_color("sim");
   snake.inject(env.body, env.food);
@@ -612,7 +640,7 @@ int cmd_selftest(const std::vector<std::string> &args) {
   uint16_t prev_head = env.body[0];
   for (int t = 0; t < ticks; t++) {
     uint16_t head_out;
-    frame = tick(snake, env, st, prev_head, head_out);
+    frame = tick(snake, env, panel, st, prev_head, head_out);
     prev_head = head_out;
     if (snake.deaths() > 0)
       break;
@@ -644,11 +672,13 @@ int cmd_selftest(const std::vector<std::string> &args) {
     check(got_body == want_body, "dead body cell set");
   // walls: equal everywhere except cells the snake covers in the frame
   // (glyphs under the body are unknowable from a single screenshot) and the
-  // 1px border (the parser never emits walls there)
+  // 1px border (the parser never emits walls there). The expected map starts
+  // from the LIVE panel words — gnawed holes the snake made along the way
+  // are real black cells now.
   std::vector<bool> covered((size_t) env.w * env.h, false);
   for (uint16_t idx : snake.body())
     covered[idx] = true;
-  std::vector<uint16_t> expect_bg = env.bg;
+  std::vector<uint16_t> expect_bg = live_words(panel);
   for (int y = 0; y < env.h; y++)
     for (int x = 0; x < env.w; x++)
       if (covered[(size_t) y * env.w + x] || x == 0 || x == env.w - 1 || y == 0 || y == env.h - 1)

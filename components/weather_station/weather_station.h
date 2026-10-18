@@ -26,8 +26,9 @@ namespace esphome::weather_station {
 //   SkyLayer            — sun/moon arc + horizon markers
 //   PrecipLayer         — precipitation particles + rain-accumulation water CA
 //   BallLayer           — bouncing balls / breakout / pixel bounce screensaver
-//   DestructionTracker  — breakout holes (BallLayer)
-//   SnakeLayer          — placeholder snake screensaver (plain BFS)
+//   DestructionTracker  — breakout holes and snake gnaws (shared)
+//   SnakeLayer          — snake screensaver (terrain-aware AI: glyph
+//                         avoidance, gnawing, coil unwind)
 class WeatherStation : public Component, public StatusSink {
  public:
   WeatherStation() {

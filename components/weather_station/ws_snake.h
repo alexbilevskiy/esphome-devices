@@ -8,44 +8,63 @@
 
 namespace esphome::weather_station {
 
-// Snake food sentinel: no free cell for food on the whole panel (spawn
+class DestructionTracker;
+
+// Snake food sentinel: no spawnable cell for food on the whole panel (spawn
 // failed) — the snake dies on the next step and respawns
 static constexpr uint16_t SNAKE_NO_FOOD = 0xFFFF;
 
 // Snake BFS ring queue capacity (power of two — indexed with & mask). The
-// queue only holds the live BFS wave layers: on an open 128x64 grid a layer
-// is at most ~min(w, h) cells and the 1-px snake body only splits waves
-// around itself, so 1024 leaves a wide margin. Overflow fails the search
-// into "no step" (a safety net — not reachable in practice).
-static constexpr size_t SNAKE_QUEUE_CAP = 1024;
+// queue holds the live wave layers of every AI search: the tier planner's
+// per-tier floods (a tier starts by enqueuing its glyph seeds — up to several
+// hundred cells on glyph-dense panels), the tail-safety flood and the unwind
+// area flood. 2048 leaves a wide margin; overflow fails a search into the
+// safe fallback (unwind / no step — a safety net, not reachable in practice).
+static constexpr size_t SNAKE_QUEUE_CAP = 2048;
 
-// Snake screensaver (Screensaver Mode = "snake"): placeholder snake on the
-// 1px panel grid. Each step runs a plain classic BFS from the food — the
-// snake's own body is the ONLY obstacle; UI glyphs are ignored and the snake
-// crawls straight over them. No gnawing, no widget collisions. A step with
-// no legal neighbor (the head sealed by its own body and the panel border)
-// kills the snake: the death hold overlay, then an instant respawn. Speed in
-// px/s (step interval = 1000 / speed).
+// Tier-planner glyph seed list capacity: the glyph frontier collected by one
+// tier flood becomes the next tier's seed set. Overflow fails the planner
+// into the unwind fallback (safe — the snake survives on panels denser than
+// this, it just stops terrain-pathing until holes/detours open a path).
+static constexpr size_t SNAKE_SEEDS_CAP = 1024;
+
+// Snake screensaver (Screensaver Mode = "snake"): terrain-aware snake on the
+// 1px panel grid. UI glyphs (non-zero background words) are gnawable walls:
+// the snake walks around them and only gnaws through terrain when it blocks
+// the way to the food — walking normally to the blocking wall first, then
+// breaching it with the minimal number of gnawed cells (never "straight
+// through" while a detour exists). Gnawed pixels are destroyed through the
+// shared DestructionTracker (bg word zeroed, healed after Screensaver Heal
+// Time, re-applied across LVGL flushes — the same holes as breakout). The
+// snake's own body is always impassable. Food and the spawned head only land
+// on black cells (bg word == 0 — inside letter cavities is fine). A coiled
+// snake unwinds: with no safe path to the food it takes the largest reachable
+// area and drifts outward from its own centroid, expanding the coil radius
+// every revolution. A step with no legal move (the head sealed by its own
+// body and the panel border) kills the snake: the death hold overlay, then an
+// instant respawn. Speed in px/s (step interval = 1000 / speed).
 //
 // Implementation is split across two TUs of this one class:
 //   ws_snake.cpp     — state, lifecycle (bind/setup/set_active/setters),
-//                      step pacing, death/respawn, rendering
-//   ws_snake_ai.cpp  — AI steering: the plain BFS search bfs_step_
+//                      step pacing, death/respawn, spawn rules, rendering
+//   ws_snake_ai.cpp  — AI steering: glyph test, tier planner (glyph
+//                      avoidance / minimal gnaw), tail-safety gate, unwind
 class SnakeLayer {
  public:
-  // Wire the collaborators (panel, status sink). Called from the facade
-  // constructor: the restored Screensaver Mode select fires on_value during
-  // its own setup (DATA priority), i.e. BEFORE the facade's setup()
-  // (AFTER_CONNECTION), so the sink must be valid from construction.
+  // Wire the collaborators (panel, status sink, destruction tracker). Called
+  // from the facade constructor: the restored Screensaver Mode select fires
+  // on_value during its own setup (DATA priority), i.e. BEFORE the facade's
+  // setup() (AFTER_CONNECTION), so the sink must be valid from construction.
   void bind(Panel *panel, StatusSink *sink);
-  // Allocate the BFS scratch (setup-time, PSRAM-first); sizes come from
+  // Allocate the AI scratch (setup-time, PSRAM-first); sizes come from
   // set_panel_size on the facade, so this runs in the facade's setup()
-  void setup(int w, int h, Panel *panel, StatusSink *sink);
+  void setup(int w, int h, Panel *panel, StatusSink *sink, DestructionTracker *destruct);
 
   // Mode switch (from the facade): entering clears the body (the snake
   // spawns on the first render tick), leaving clears it too (the next erase
-  // pass restores the last frame's snake pixels).
-  // Score/best/deaths survive the switch in RAM.
+  // pass restores the last frame's snake pixels). Destruction holes are
+  // cleared by the facade on any mode switch. Score/best/deaths survive the
+  // switch in RAM.
   void set_active(bool v);
 
   void set_speed(float px_per_s);
@@ -58,7 +77,7 @@ class SnakeLayer {
   // tail stays in place until the pending growth is used up
   void set_growth(int v);
 
-  // One render tick: step pacing, BFS steps, death hold, and pushing the
+  // One render tick: step pacing, AI steps, death hold, and pushing the
   // current state (food + body) into `pixels`
   void update(std::vector<Pixel> &pixels);
 
@@ -69,8 +88,8 @@ class SnakeLayer {
   const char *death_reason() const { return this->death_reason_; }
 
  protected:
-  // One step: BFS picks the next cell, the body moves. Returns false if the
-  // snake died (already reset by die_).
+  // One step: the AI picks the next cell, the body moves. Returns false if
+  // the snake died (already reset by die_)
   bool step_once_();
   // Death: freeze the body in place (drawn dark red, no stepping) for
   // SNAKE_DEATH_HOLD_MS, remember the reason and the score; the actual
@@ -78,21 +97,43 @@ class SnakeLayer {
   void die_(const char *reason);
   void reset_();
   void spawn_food_();
-  // Plain BFS from the food over the panel (4-neighborhood): the snake's own
-  // body is the only obstacle (the tail included), the panel border is not
-  // generated. No distance map: the search runs over a 1-bit visited map and
-  // records the BFS level of the first discovery of each head-neighbor —
-  // the first discovery level IS the shortest step count from the food, so
-  // the minimal level picks the same step a dist-map flood would; the first
-  // step is the head-neighbor with the minimal level (ties: first in the
-  // fixed neighbor order). Returns false when no head-neighbor is reached —
-  // the head is sealed by its own body and the border.
-  bool bfs_step_(uint16_t head, uint16_t food, uint16_t &next);
+  // Step decision for one snake step (ws_snake_ai.cpp). Plan::Step: `next`
+  // holds a safe step toward the food — the tier planner ranks the head
+  // neighbors by the lexicographic (gnawed cells, steps) path cost (walk
+  // around glyphs, gnaw the minimal breach when the terrain blocks the way)
+  // and the tail-safety gate rejects moves that would seal the head.
+  // Plan::Unwind: no safe path to the food (the snake coiled itself in) —
+  // `next` holds a ring-unwinding move. Plan::None: no legal move at all —
+  // the caller dies.
+  enum class Plan { Step, Unwind, None };
+  Plan plan_step_(uint16_t head, uint16_t food, uint16_t &next);
+  // True when the background snapshot carries a glyph (terrain) word at the
+  // cell: a gnawable wall for the AI, never a food/head spawn position.
+  // Destroyed pixels (holes) and pre-snapshot panels read as free.
+  bool glyph_at_(uint16_t idx) const;
+  // Tail-safety gate: simulate the move to `next` (the tail vacates unless
+  // the move eats or growth is pending) and flood over the remaining body —
+  // glyphs are passable (gnawable), the body and the border are not. Safe
+  // when the new head position can still reach the tail region (the vacated
+  // tail cell, or any cell adjacent to it when the tail stays this step).
+  // Uses visited_/queue_ — must not run while another search holds them.
+  bool step_safe_(uint16_t next) const;
+  // Ring-unwind move (coil breakout): among the legal head neighbors pick
+  // the one with the largest reachable free area (body = wall, glyphs
+  // passable), tie-broken by the largest distance from the body centroid —
+  // the coil expands its radius every revolution. Returns false when there
+  // is no legal neighbor (sealed). Uses visited_/queue_.
+  bool unwind_step_(uint16_t head, uint16_t &next) const;
   // Occupied by the snake body (O(1) via the occupancy bitmap)
   bool body_at_(uint16_t idx) const;
 
   Panel *panel_{nullptr};
   StatusSink *sink_{nullptr};
+  // Shared destruction tracker (the facade's, same instance BallLayer uses
+  // in breakout): gnawed glyph pixels are destroyed through it — bg word
+  // zeroed, heal per Screensaver Heal Time, flush re-apply. Modes are
+  // mutually exclusive, so the two layers never fight over it.
+  DestructionTracker *destruct_{nullptr};
   int panel_w_{128};
   int panel_h_{64};
 
@@ -112,14 +153,17 @@ class SnakeLayer {
   // slot for the same duration
   uint32_t dead_until_ms_{0};
   char death_reason_[12]{"none"};
-  // BFS scratch: 1-bit body occupancy bitmap, 1-bit per-search visited map
-  // and the BFS ring queue (~4 KB at 128x64 total). Allocated once in
-  // setup() and reused in place — no per-step allocations. No distance map:
-  // the BFS records the first discovery level of each head-neighbor
-  // candidate instead (see bfs_step_ in ws_snake_ai.cpp).
+  // AI scratch: 1-bit body occupancy bitmap, 1-bit per-search visited map,
+  // the BFS ring queue and the tier-planner glyph seed list (~8 KB at
+  // 128x64 total). Allocated once in setup() and reused in place — no
+  // per-step allocations. No distance map anywhere: the searches record the
+  // first-discovery level of the few cells they actually rank (the head
+  // neighbors), see ws_snake_ai.cpp. Seed/queue overflow fails a search
+  // into the safe fallback.
   std::unique_ptr<uint8_t[]> occ_{};
-  std::unique_ptr<uint8_t[]> visited_{};  // cleared at the start of each BFS
+  std::unique_ptr<uint8_t[]> visited_{};  // cleared at the start of each search
   std::unique_ptr<uint16_t[]> queue_{};
+  std::unique_ptr<uint16_t[]> seeds_{};   // tier planner: glyph seeds per tier
    // Snake Color = "gray" = monochrome body gradient (SNAKE_GRAY_V at the
    // neck, falling to 60% toward the tail, head stays white); anything
    // else = the rainbow gradient
