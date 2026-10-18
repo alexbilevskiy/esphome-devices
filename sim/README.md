@@ -74,8 +74,10 @@ Determinism: `SNAKE_SIM_SEED=<n>` fixes `std::rand` (default: time). Same seed
 - `run`: `EAT` lines track score/length/new food; `DEATH (wall|self)` prints
   the frozen-board ASCII. Deaths by `self` = the AI got the snake sealed —
   with the terrain-aware AI (glyph avoidance, minimal-breach gnawing,
-  tail-safety gate, ring unwind) this should stay at 0; on the historical
-  plain-BFS placeholder it was the main weakness (263/300 bench deaths).
+  tail-safety gate, honest ring unwind) this is rare and legitimate: a coiled
+  snake never gnaws while unwinding, it fills its free pocket and dies if it
+  runs out of space. On the historical plain-BFS placeholder self-seal was
+  the main weakness (263/300 bench deaths).
 - Gnawed glyphs: the snake destroys pixels it crawls through when terrain
   blocks the path (minimal breach — watch `walls:` counts drop between a
   `capture` of the pristine panel and the run's `--dump-frame`); holes heal

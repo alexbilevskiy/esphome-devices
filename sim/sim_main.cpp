@@ -538,8 +538,14 @@ int cmd_bench(const std::vector<std::string> &args) {
       if (t == 0 || head_out != prev_head)
         ep_steps++;
       prev_head = head_out;
-      if (snake.deaths() > deaths_before)
+      if (snake.deaths() > deaths_before) {
+        const auto &b = snake.body();
+        uint16_t head = b.empty() ? 0 : b[0];
+        std::printf("  ep %d: DEATH (%s) tick %d score=%d len=%zu head=%s food=%s\n", ep,
+                    snake.reason(), t, snake.score(), b.size(), xy(head, env.w).c_str(),
+                    snake.food() != NO_FOOD ? xy(snake.food(), env.w).c_str() : "-");
         break;  // died this tick (death hold skipped — virtual time is free)
+      }
     }
     if (snake.deaths() == deaths_before) {
       alive++;

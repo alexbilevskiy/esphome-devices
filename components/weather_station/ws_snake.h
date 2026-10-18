@@ -38,11 +38,15 @@ static constexpr size_t SNAKE_SEEDS_CAP = 1024;
 // Time, re-applied across LVGL flushes — the same holes as breakout). The
 // snake's own body is always impassable. Food and the spawned head only land
 // on black cells (bg word == 0 — inside letter cavities is fine). A coiled
-// snake unwinds: with no safe path to the food it takes the largest reachable
-// area and drifts outward from its own centroid, expanding the coil radius
-// every revolution. A step with no legal move (the head sealed by its own
-// body and the panel border) kills the snake: the death hold overlay, then an
-// instant respawn. Speed in px/s (step interval = 1000 / speed).
+// snake unwinds: with no path to the food at all (its own body ring, no
+// terrain way through) it takes the largest reachable FREE area and drifts
+// outward from its own centroid, expanding the coil radius every revolution
+// — and it never gnaws while unwinding: chewing the UI while waiting for its
+// own body to untangle would be cheating; when the free pocket runs out of
+// moves it dies an honest death. A step with no legal move (the head sealed
+// by its own body, terrain and the panel border) kills the snake: the death
+// hold overlay, then an instant respawn. Speed in px/s (step interval =
+// 1000 / speed).
 //
 // Implementation is split across two TUs of this one class:
 //   ws_snake.cpp     — state, lifecycle (bind/setup/set_active/setters),
@@ -101,10 +105,11 @@ class SnakeLayer {
   // holds a safe step toward the food — the tier planner ranks the head
   // neighbors by the lexicographic (gnawed cells, steps) path cost (walk
   // around glyphs, gnaw the minimal breach when the terrain blocks the way)
-  // and the tail-safety gate rejects moves that would seal the head.
-  // Plan::Unwind: no safe path to the food (the snake coiled itself in) —
-  // `next` holds a ring-unwinding move. Plan::None: no legal move at all —
-  // the caller dies.
+  // and the tail-safety gate rejects moves that would seal the head. The
+  // planner may always propose gnaw steps along a minimal-breach path to the
+  // food. Plan::Unwind: no path to the food at all (the snake coiled itself
+  // in, no terrain way through) — `next` holds a ring-unwinding move.
+  // Plan::None: no legal move at all — the caller dies.
   enum class Plan { Step, Unwind, None };
   Plan plan_step_(uint16_t head, uint16_t food, uint16_t &next);
   // True when the background snapshot carries a glyph (terrain) word at the
@@ -113,16 +118,19 @@ class SnakeLayer {
   bool glyph_at_(uint16_t idx) const;
   // Tail-safety gate: simulate the move to `next` (the tail vacates unless
   // the move eats or growth is pending) and flood over the remaining body —
-  // glyphs are passable (gnawable), the body and the border are not. Safe
-  // when the new head position can still reach the tail region (the vacated
-  // tail cell, or any cell adjacent to it when the tail stays this step).
-  // Uses visited_/queue_ — must not run while another search holds them.
+  // the body and the border are not passable, glyphs are (the snake can gnaw
+  // its way out of a pocket it walked into). Safe when the new head position
+  // can still reach the tail region (the vacated tail cell, or any cell
+  // adjacent to it when the tail stays this step). Uses visited_/queue_ —
+  // must not run while another search holds them.
   bool step_safe_(uint16_t next) const;
-  // Ring-unwind move (coil breakout): among the legal head neighbors pick
-  // the one with the largest reachable free area (body = wall, glyphs
-  // passable), tie-broken by the largest distance from the body centroid —
-  // the coil expands its radius every revolution. Returns false when there
-  // is no legal neighbor (sealed). Uses visited_/queue_.
+  // Ring-unwind move (coil breakout): among the legal FREE head neighbors
+  // (body and glyphs are walls — the snake never gnaws while unwinding) pick
+  // the one with the largest reachable free area, tie-broken by the largest
+  // distance from the body centroid — the coil expands its radius every
+  // revolution. Returns false when there is no legal free move (sealed): an
+  // honest loss instead of chewing the UI while waiting. Uses visited_/
+  // queue_.
   bool unwind_step_(uint16_t head, uint16_t &next) const;
   // Occupied by the snake body (O(1) via the occupancy bitmap)
   bool body_at_(uint16_t idx) const;
