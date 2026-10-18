@@ -1398,9 +1398,7 @@ text_sensor:
     icon: mdi:snake
     update_interval: 1s
     lambda: |-
-      if (id(ws).get_snake_dead_until_ms() != 0)
-        return std::string(id(ws).get_snake_death_reason());
-      return std::string("none");
+      return std::string(id(ws).get_snake_death_reason());
 
 status_led:
   pin:

@@ -7,11 +7,10 @@
 
 namespace esphome::weather_station {
 
-// Breakout mode destruction state, shared by the ball modes (breakout
-// bounces) and the snake (glyph gnawing strikes): 1 bit per panel pixel marks
-// destroyed (holed) widget pixels — holes survive LVGL flushes via re-apply
-// in on_flush_start — and heal records track their age for self-healing
-// (configurable Screensaver Heal Time, 0 = permanent).
+// Breakout mode destruction state (BallLayer bounces): 1 bit per panel pixel
+// marks destroyed (holed) widget pixels — holes survive LVGL flushes via
+// re-apply in on_flush_start — and heal records track their age for
+// self-healing (configurable Screensaver Heal Time, 0 = permanent).
 class DestructionTracker {
  public:
   void setup(int w, int h, Panel *panel);
@@ -24,7 +23,7 @@ class DestructionTracker {
   // Arcanoid-style destruction: a bounce destroys the live (non-black) widget
   // pixels in the hit area. The hole is written into bg_ so every erase/restore
   // path (balls, rain) reproduces it for free, and the pixel becomes passable —
-  // the ball bounces off glyphs and gnaws through them hit by hit.
+  // the ball bounces off glyphs and breaks through them hit by hit.
   void destroy_area(int x1, int y1, int x2, int y2);
 
   // Expire holes older than heal_ticks_ (0 disables healing entirely). The bit

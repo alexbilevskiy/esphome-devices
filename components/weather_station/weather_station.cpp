@@ -26,7 +26,7 @@ void WeatherStation::setup() {
   this->precip_.setup(this->panel_.width(), this->panel_.height(), &this->panel_);
   this->destruct_.setup(this->panel_.width(), this->panel_.height(), &this->panel_);
   this->balls_.setup(this->panel_.width(), this->panel_.height(), &this->panel_, &this->destruct_);
-  this->snake_.setup(this->panel_.width(), this->panel_.height(), &this->panel_, &this->destruct_, this);
+  this->snake_.setup(this->panel_.width(), this->panel_.height(), &this->panel_, this);
   this->pixels_.reserve(256);
   this->prev_pixels_.reserve(256);
   this->last_render_ms_ = millis() - 20;  // first render tick fires immediately
@@ -43,10 +43,10 @@ void WeatherStation::on_flush_start(uint8_t *data, uint32_t stride_bytes, uint32
   }
   uint16_t *words = reinterpret_cast<uint16_t *>(data);
   const size_t stride_px = stride_bytes / 2;
-  // Destruction holes survive LVGL flushes (breakout bounces and snake
-  // gnaw strikes): re-apply them to the fresh snapshot AND to the buffer,
-  // so the flush carries them to the panel
-  if (this->balls_.breakout_mode() || this->snake_.active())
+  // Destruction holes survive LVGL flushes (breakout bounces): re-apply
+  // them to the fresh snapshot AND to the buffer, so the flush carries them
+  // to the panel
+  if (this->balls_.breakout_mode())
     this->destruct_.apply_destroyed(words, stride_px);
   // Draw the overlay into the buffer before it is flushed: the panel receives
   // the complete frame (UI + overlay) in one pass — no blink. The buffer is

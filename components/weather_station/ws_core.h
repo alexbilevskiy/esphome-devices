@@ -125,8 +125,8 @@ inline void set_bit(uint8_t *bits, int idx, bool value) {
     bits[idx >> 3] &= (uint8_t) ~(1u << (idx & 7));
 }
 
-// Large scratch buffers (background snapshot, water CA, snake search, the
-// frame-liveness bitmap) prefer PSRAM when it is available: the internal heap
+// Large scratch buffers (background snapshot, water CA, snake BFS scratch,
+// the frame-liveness bitmap) prefer PSRAM when it is available: the internal heap
 // on this device is nearly exhausted by the LVGL draw buffer + HUB75 DMA
 // framebuffer + WiFi stacks, and every new internal allocation tips it over
 // (operator new threw std::bad_alloc three times while adding the
@@ -139,7 +139,7 @@ void *alloc_big(size_t bytes);
 // The drawing surface shared by all overlay layers: the HUB75 display for
 // direct-to-framebuffer writes, the background snapshot copied from the LVGL
 // draw buffer on every flush (the obstacle map for ball pixel collisions /
-// snake pathfinding / rain landing, and the erase source that restores the
+// rain landing, and the erase source that restores the
 // exact composited color under each overlay pixel), the panel dimensions and
 // the extra-dim color scaling.
 class Panel {

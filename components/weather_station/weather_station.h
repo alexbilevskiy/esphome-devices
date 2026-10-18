@@ -25,17 +25,17 @@ namespace esphome::weather_station {
 //   SkyLayer            — sun/moon arc + horizon markers
 //   PrecipLayer         — precipitation particles + rain-accumulation water CA
 //   BallLayer           — bouncing balls / breakout / pixel bounce screensaver
-//   DestructionTracker  — breakout holes, shared by BallLayer and SnakeLayer
-//   SnakeLayer          — self-playing snake screensaver
+//   DestructionTracker  — breakout holes (BallLayer)
+//   SnakeLayer          — placeholder snake screensaver (plain BFS)
 class WeatherStation : public Component, public StatusSink {
  public:
   WeatherStation() {
     // Wire the snake's collaborators right away: restored template selects
     // fire on_value during their own setup (DATA priority), BEFORE this
     // facade's setup() (AFTER_CONNECTION) gets a chance to run — so panel /
-    // destruction tracker / status sink must be valid from construction.
-    // All three are members (or this), nothing to allocate here.
-    this->snake_.bind(&this->panel_, &this->destruct_, this);
+    // status sink must be valid from construction. Both are members (or
+    // this), nothing to allocate here.
+    this->snake_.bind(&this->panel_, this);
   }
 
   void setup() override;
@@ -102,9 +102,9 @@ class WeatherStation : public Component, public StatusSink {
   // Current message ("" = none); valid until the next set/clear call
   const char *get_status_message() const { return this->status_message_; }
 
-  // Snake death info for the HA text sensor
+  // Snake death info for the HA text sensor: the reason of the last death,
+  // "none" before the first one — kept until the next death
   const char *get_snake_death_reason() const { return this->snake_.death_reason(); }
-  uint32_t get_snake_dead_until_ms() const { return this->snake_.dead_until_ms(); }
 
   // Exclusion rects: YAML layer reads LVGL widget bounding boxes and pushes
   // them here once per second (clear -> add... -> commit). commit also
