@@ -6,15 +6,16 @@ namespace esphome::weather_station {
 // --- SnakeLayer AI: terrain-aware steering -----------------------------------
 //
 // The head steps toward the food across a panel where UI glyphs (non-zero
-// background words) are gnawable walls and the snake's own body is an
-// absolute wall. Three decision layers, in priority order:
+// background words) are gnawable walls and every snake body — the mover's
+// own, other live snakes' and corpses — is an absolute wall. Three decision
+// layers, in priority order:
 //
 // 1. Tier planner — path cost is the lexicographic pair (gnawed cells,
 //    steps): entering a free (black) cell costs 1, entering a glyph costs
 //    GNAW_COST (more than the longest possible pure walk, so any glyph-free
 //    path beats any path with gnaws and a smaller gnaw count always beats a
-//    larger one), the body and the border are impassable. The result: when a
-//    clean path exists the snake walks around the glyphs; when the terrain
+//    larger one), the bodies and the border are impassable. The result: when
+//    a clean path exists the snake walks around the glyphs; when the terrain
 //    blocks it, it walks normally to the blocking wall and gnaws the minimal
 //    breach — never straight through while a detour exists. Implemented
 //    tier-by-tier (tier k = cells reachable with k gnawed cells): each tier
@@ -22,9 +23,12 @@ namespace esphome::weather_station {
 //    by the previous tier; glyph neighbors of the flooded region become the
 //    next tier's seeds (a glyph seed acts as a flood source too, so multi-
 //    cell-thick walls cost one gnaw per cell). Each tier flood runs to
-//    exhaustion so the next tier's seed frontier is complete (the minimal
-//    breach point must not be missed); the cumulative 1-bit visited map keeps
-//    the total work across all tiers at about two grid passes. The four
+//    exhaustion while some candidate is still unranked — but the moment the
+//    last candidate is ranked, the cascade stops mid-flood: the recorded
+//    costs are final (first discovery in the earliest tier IS the minimal
+//    cost) and the remaining frontier would serve tiers that are never
+//    reached; the cumulative 1-bit visited map keeps the total work bounded
+//    by about two grid passes. The four
 //    head-neighbor candidates record their cost at first discovery (first
 //    discovery in the earliest tier IS the minimal cost; within a tier the
 //    step count carries the seed-level approximation — the seed's own walk
@@ -36,21 +40,26 @@ namespace esphome::weather_station {
 //    cells alone — the gnaw-escape route is what makes such pockets
 //    enterable at all. When NO path exists — the snake coiled into a body
 //    ring with no terrain way through — nothing is ranked and the honest
-//    unwind takes over (see layer 3).
+//    unwind takes over (see layer 3). In the serpentarium the same flood
+//    treats the other snakes' bodies (and corpses) as ordinary walls: the
+//    paths route around the traffic, and a snake sealed by the crowd dies
+//    instead of stepping into it.
 //
 // 2. Tail-safety gate — a candidate is stepped on only if, after the move
 //    (the tail vacates unless the move eats or growth is pending), the new
 //    head can still reach the tail region through non-body cells (glyphs
 //    count as passable: they can be gnawed — this is also what makes
-//    dead-end pocket entries with the food inside legal). Rejected
-//    candidates fall through to the next-best, then to unwinding. This gate
-//    is what keeps the greedy per-step following from sealing the head
-//    inside its own coil.
+//    dead-end pocket entries with the food inside legal). Other snakes'
+//    cells are conservatively assumed to stay occupied (their tails move
+//    too, but predicting them is not worth the complexity — the gate errs
+//    on the safe side). Rejected candidates fall through to the next-best,
+//    then to unwinding. This gate is what keeps the greedy per-step
+//    following from sealing the head inside its own coil.
 //
 // 3. Ring unwind — no path to the food at all means the snake coiled itself
 //    in: its own body ring, with no terrain way through, separates it from
 //    the food. It then takes the legal FREE move with the largest reachable
-//    free area (body and glyphs are walls — no gnawing during unwind:
+//    free area (bodies and glyphs are walls — no gnawing during unwind:
 //    chewing the UI while waiting for its own body to untangle would be
 //    cheating), tie-broken by the largest distance from the body centroid —
 //    the coil expands its radius every revolution until a path to the food
@@ -58,10 +67,11 @@ namespace esphome::weather_station {
 //    an honest loss instead of chewing through the UI while waiting.
 //
 // All searches run on the shared scratch (visited_ 1-bit map + ring queue +
-// seed list), sequentially, with no per-step allocation. Floods from the
-// food / the body / the candidates use the same first-discovery trick as the
-// original plain-BFS implementation, so no parent map is needed anywhere.
-// State/rendering live in ws_snake.cpp; this TU only decides where to step.
+// seed list), sequentially (a unit's steps are processed one at a time), with
+// no per-step allocation. Floods from the food / the bodies / the candidates
+// use the same first-discovery trick as the original plain-BFS implementation,
+// so no parent map is needed anywhere. State/rendering live in ws_snake.cpp;
+// this TU only decides where to step.
 
 namespace {
 
@@ -81,7 +91,7 @@ bool SnakeLayer::glyph_at_(uint16_t idx) const {
   return this->panel_ != nullptr && this->panel_->bg_valid() && this->panel_->bg_word(idx) != 0;
 }
 
-SnakeLayer::Plan SnakeLayer::plan_step_(uint16_t head, uint16_t food, uint16_t &next) {
+SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t food, uint16_t &next) {
   if (this->visited_ == nullptr || this->queue_ == nullptr || this->seeds_ == nullptr)
     return Plan::None;
   const int w = this->panel_w_;
@@ -95,8 +105,9 @@ SnakeLayer::Plan SnakeLayer::plan_step_(uint16_t head, uint16_t food, uint16_t &
   static const int8_t DX[4] = {1, -1, 0, 0};
   static const int8_t DY[4] = {0, 0, 1, -1};
 
-  // Head-neighbor candidates in the fixed neighbor order; body and border
-  // neighbors are not steps
+  // Head-neighbor candidates in the fixed neighbor order; any body (own,
+  // other live snakes, corpses) and border neighbors are not steps — moving
+  // into a body is death, so it is never ranked
   uint16_t cand[4];
   uint32_t cand_dist[4];
   int ncand = 0;
@@ -108,55 +119,64 @@ SnakeLayer::Plan SnakeLayer::plan_step_(uint16_t head, uint16_t food, uint16_t &
     if (nx < 0 || nx >= w || ny < 0 || ny >= h)
       continue;
     uint16_t nb = (uint16_t) (ny * w + nx);
-    if (this->body_at_(nb))
+    if (this->any_body_at_(nb))
       continue;
     cand[ncand] = nb;
     cand_dist[ncand] = DIST_INF;
     ncand++;
   }
   if (ncand == 0)
-    return Plan::None;  // sealed by the border and the own body
+    return Plan::None;  // sealed by the border and the bodies
 
   // Candidate cost recording at first discovery (a cell matches at most one
-  // candidate — the candidates are distinct head neighbors)
+  // candidate — the candidates are distinct head neighbors). Returns true
+  // when this call ranked a candidate: the recorded cost is FINAL (first
+  // discovery in the earliest tier is the minimal one and nothing rewrites
+  // it), so once every candidate is ranked the cascade can stop mid-flood —
+  // no deeper tier is needed and no decision can change.
+  int unranked = ncand;
   auto record = [&](uint16_t cell, uint32_t dist) {
     for (int c = 0; c < ncand; c++) {
       if (cand[c] == cell && cand_dist[c] == DIST_INF) {
         cand_dist[c] = dist;
-        return;
+        unranked--;
+        return true;
       }
     }
+    return false;
   };
 
   // Tier loop. Cumulative visited map — a cell flooded in an earlier
   // (cheaper) tier is never revisited. Each tier flood runs to exhaustion
-  // (no early exit once the candidates are ranked): a truncated flood would
-  // leave the next tier's glyph frontier incomplete and could miss the
-  // minimal breach point.
+  // while some candidate is still unranked (a truncated flood would leave
+  // the next tier's glyph frontier incomplete and could miss the minimal
+  // breach point) — but the moment the LAST candidate is ranked, the flood
+  // and the whole tier loop stop immediately: the recorded costs are final
+  // and the remaining frontier would serve tiers that are never reached.
   std::memset(visited, 0, ((size_t) total + 7) / 8);
   size_t seeds_n = 0;
   seeds[seeds_n++] = food;
   set_bit(visited, (int) food, true);
   uint32_t tier_base = 0;  // tier * GNAW_COST for the tier being flooded
-  int unranked = ncand;
   bool overflow = false;
+  bool ranked_all = false;
   while (unranked > 0 && !overflow) {
     // Seed the tier flood: the food at tier 0, the glyph frontier collected
     // by the previous tier afterwards. Seeds flood at cost tier_base.
     size_t qh = 0, qt = 0;
-    for (size_t i = 0; i < seeds_n; i++) {
+    for (size_t i = 0; i < seeds_n && !ranked_all; i++) {
       if (qt - qh >= SNAKE_QUEUE_CAP) {
         overflow = true;
         break;
       }
-      record(seeds[i], tier_base);
+      ranked_all = record(seeds[i], tier_base) && unranked == 0;
       queue[qt & qmask] = seeds[i];
       qt++;
     }
     seeds_n = 0;  // reused to collect the next tier's glyph seeds
     uint32_t level = 0;
     size_t level_end = qt;
-    while (qh != qt) {
+    while (qh != qt && !ranked_all) {
       if (qh == level_end) {
         level++;
         level_end = qt;
@@ -173,12 +193,14 @@ SnakeLayer::Plan SnakeLayer::plan_step_(uint16_t head, uint16_t food, uint16_t &
         uint16_t nb = (uint16_t) (ny * w + nx);
         if (test_bit(visited, (int) nb))
           continue;  // visited (flooded in this or an earlier tier)
-        if (this->body_at_(nb))
-          continue;  // the snake's own body is an absolute wall
+        if (this->any_body_at_(nb))
+          continue;  // every snake body — own, others', corpses — is a wall
         set_bit(visited, (int) nb, true);
         if (nb == food || !this->glyph_at_(nb)) {
           // Free cell: the flood continues through it
-          record(nb, tier_base + level + 1);
+          ranked_all = record(nb, tier_base + level + 1) && unranked == 0;
+          if (ranked_all)
+            break;
           if (qt - qh >= SNAKE_QUEUE_CAP) {
             overflow = true;
             break;
@@ -189,7 +211,9 @@ SnakeLayer::Plan SnakeLayer::plan_step_(uint16_t head, uint16_t food, uint16_t &
           // Glyph: the next tier's first gnaw step. Its own walk level is
           // dropped here — the seed-level approximation (see the header);
           // the gnaw count stays exact.
-          record(nb, tier_base + GNAW_COST);
+          ranked_all = record(nb, tier_base + GNAW_COST) && unranked == 0;
+          if (ranked_all)
+            break;
           if (seeds_n >= SNAKE_SEEDS_CAP) {
             overflow = true;
             break;
@@ -198,6 +222,8 @@ SnakeLayer::Plan SnakeLayer::plan_step_(uint16_t head, uint16_t food, uint16_t &
         }
       }
     }
+    if (ranked_all)
+      break;  // every candidate has its final cost — stop mid-flood
     if (seeds_n == 0)
       break;  // no deeper terrain to cross — unreached candidates stay INF
     tier_base += GNAW_COST;
@@ -227,20 +253,20 @@ SnakeLayer::Plan SnakeLayer::plan_step_(uint16_t head, uint16_t food, uint16_t &
   for (int i = 0; i < ncand; i++) {
     if (cand_dist[order[i]] == DIST_INF)
       break;  // the rest are unreachable from the food
-    if (this->step_safe_(cand[order[i]])) {
+    if (this->step_safe_(s, cand[order[i]])) {
       next = cand[order[i]];
       return Plan::Step;
     }
   }
 
   // No safe path to the food — the snake coiled itself in: unwind
-  if (this->unwind_step_(head, next))
+  if (this->unwind_step_(s, head, next))
     return Plan::Unwind;
   return Plan::None;
 }
 
-bool SnakeLayer::step_safe_(uint16_t next) const {
-  if (this->visited_ == nullptr || this->queue_ == nullptr || this->body_.empty())
+bool SnakeLayer::step_safe_(SnakeUnit &s, uint16_t next) const {
+  if (this->visited_ == nullptr || this->queue_ == nullptr || s.body_.empty())
     return false;
   const int w = this->panel_w_;
   const int total = w * this->panel_h_;
@@ -255,14 +281,16 @@ bool SnakeLayer::step_safe_(uint16_t next) const {
   // move eats (the growth applies on the following steps) or growth is
   // pending. Glyphs count as passable escape routes — the snake can gnaw
   // its way out of a pocket it walked into (and into the pocket with the
-  // food in the first place); the body and the border are not passable.
-  const uint16_t tail = this->body_.back();
+  // food in the first place); any snake body (own or other, live or corpse)
+  // and the border are not passable. Other snakes' tails are conservatively
+  // assumed to stay — their moves are not predicted.
+  const uint16_t tail = s.body_.back();
   const bool eat = (next == (uint16_t) this->food_);
-  const bool tail_pops = !eat && this->growth_pending_ == 0;
+  const bool tail_pops = !eat && s.growth_pending_ == 0;
   auto blocked = [&](uint16_t n) {
     if (n == next)
       return true;  // the new head position
-    if (!this->body_at_(n))
+    if (!this->any_body_at_(n))
       return false;
     return !(tail_pops && n == tail);  // the vacated tail cell is free
   };
@@ -325,7 +353,7 @@ bool SnakeLayer::step_safe_(uint16_t next) const {
   return false;  // the move seals the head off from the tail region
 }
 
-bool SnakeLayer::unwind_step_(uint16_t head, uint16_t &next) const {
+bool SnakeLayer::unwind_step_(SnakeUnit &s, uint16_t head, uint16_t &next) const {
   if (this->visited_ == nullptr || this->queue_ == nullptr)
     return false;
   const int w = this->panel_w_;
@@ -351,7 +379,7 @@ bool SnakeLayer::unwind_step_(uint16_t head, uint16_t &next) const {
     if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
       continue;
     uint16_t nb = (uint16_t) (ny * w + nx);
-    if (this->body_at_(nb) || this->glyph_at_(nb))
+    if (this->any_body_at_(nb) || this->glyph_at_(nb))
       continue;
     cand[ncand++] = nb;
   }
@@ -359,13 +387,13 @@ bool SnakeLayer::unwind_step_(uint16_t head, uint16_t &next) const {
     return false;  // sealed — the caller dies
 
   // 1) Reachable free area per candidate (the coil-escape heuristic: head
-  //    for the largest open space). Occupancy after the move; body AND
+  //    for the largest open space). Occupancy after the move; bodies AND
   //    glyphs are walls — the area measures how badly the candidate is
   //    enclosed, which is the only thing that can kill during unwind.
-  const uint16_t tail = this->body_.back();
-  const int bcx = (int) this->body_.size();  // centroid divisor (cell count)
+  const uint16_t tail = s.body_.back();
+  const int bcx = (int) s.body_.size();  // centroid divisor (cell count)
   uint64_t sx = 0, sy = 0;
-  for (uint16_t pos : this->body_) {
+  for (uint16_t pos : s.body_) {
     sx += pos % w;
     sy += pos / w;
   }
@@ -375,11 +403,11 @@ bool SnakeLayer::unwind_step_(uint16_t head, uint16_t &next) const {
   uint32_t cand_area[4] = {0, 0, 0, 0};
   for (int c = 0; c < ncand; c++) {
     const bool tail_pops =
-        (cand[c] != (uint16_t) this->food_) && this->growth_pending_ == 0;
+        (cand[c] != (uint16_t) this->food_) && s.growth_pending_ == 0;
     auto blocked = [&](uint16_t n) {
       if (n == cand[c] || this->glyph_at_(n))
         return true;  // the candidate itself and the terrain are walls
-      if (!this->body_at_(n))
+      if (!this->any_body_at_(n))
         return false;
       return !(tail_pops && n == tail);
     };

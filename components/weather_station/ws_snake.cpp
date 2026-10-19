@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace esphome::weather_station {
 
@@ -15,6 +16,17 @@ static const char *const TAG = "weather_station";
 static const uint32_t SNAKE_DEATH_HOLD_MS = 15000;
 // Dark red body color while dead (hsv: hue 0, sat 1, value 0.25)
 static const float SNAKE_DEAD_V = 0.25f;
+
+// Serpentarium round-over hold: when one snake remains, everything freezes
+// for this long while the winner shows on the bottom widget, then a full
+// respawn of all snakes starts the next round. Same duration as the single
+// death hold.
+static const uint32_t SNAKE_ROUND_HOLD_MS = 15000;
+
+// Single-mode catch-up cap: steps due per render tick (speeds above 50 px/s
+// need several steps per 20ms tick). The serpentarium ignores it — one step
+// per snake per tick (see step_unit_).
+static constexpr int SNAKE_STEP_CATCHUP_MAX = 8;
 
 // Ram (gnaw strain): before stepping onto a glyph the snake stands still for
 // this long, then the pixel is destroyed and the stored step commits. Fixed
@@ -43,6 +55,16 @@ static const float SNAKE_GRAY_V = 180.0f / 255.0f;
 // panel (glyph palette, icons, sky overlay), unlike the rainbow/white head
 // colors which collide with the clock and icon pixels.
 static const uint8_t SNAKE_SIM_BODY_V = 180;
+
+// Snake Color = "random": solid vivid base hues (drawn at s = 1, brightness
+// falling to 60% toward the tail — the gray falloff) picked per snake by
+// shuffling this pool each round — distinct hues, two snakes never look
+// alike. One entry per SNAKE_MAX_UNITS. Red (~0 deg) is excluded: a
+// full-brightness red head is exactly the food color. Blue (~240 deg) is
+// excluded too: noticeably dimmer than the rest on HUB75 panels — the
+// "invisible shade" case.
+static const float SNAKE_RANDOM_HUES[SNAKE_MAX_UNITS] = {30.0f,  55.0f,  90.0f, 120.0f, 155.0f,
+                                                         180.0f, 200.0f, 280.0f, 310.0f, 335.0f};
 
 // HSV -> RGB888 (h in degrees [0, 360), s/v in [0, 1]); the s = 0 case
 // (snake head) falls out naturally: c = 0 -> r = g = b = v
@@ -88,37 +110,54 @@ void SnakeLayer::setup(int w, int h, Panel *panel, StatusSink *sink, Destruction
   this->destruct_ = destruct;
   this->panel_w_ = w;
   this->panel_h_ = h;
-  // AI scratch: 1-bit occupancy bitmap, 1-bit per-search visited map, the
-  // BFS ring queue and the tier-planner glyph seed list (~8 KB at 128x64).
-  // Only when the packed cell position fits uint16_t and never collides with
-  // the SNAKE_NO_FOOD sentinel (y * panel_w + x < 0xFFFF)
+  // AI scratch: 1-bit layer-wide occupancy bitmap (all snakes — this is what
+  // the AI treats as walls), 1-bit per-search visited map, the BFS ring
+  // queue and the tier-planner glyph seed list (~9 KB at 128x64). The
+  // per-unit occupancy bitmaps (1 KB each) are allocated lazily in
+  // build_units_(). Only when the packed cell position fits uint16_t and
+  // never collides with the SNAKE_NO_FOOD sentinel (y * panel_w + x < 0xFFFF)
   const size_t total_cells = (size_t) w * (size_t) h;
   if (total_cells < 0xFFFF) {
-    this->occ_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
+    this->occ_any_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
     this->visited_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
     this->queue_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big(SNAKE_QUEUE_CAP * sizeof(uint16_t)));
     this->seeds_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big(SNAKE_SEEDS_CAP * sizeof(uint16_t)));
-    std::memset(this->occ_.get(), 0, (total_cells + 7) / 8);
+    std::memset(this->occ_any_.get(), 0, (total_cells + 7) / 8);
   }
 }
 
-void SnakeLayer::set_active(bool v) {
-  if (v == this->active_)
+void SnakeLayer::set_mode(bool active, bool serpentarium) {
+  if (active == this->active_ && serpentarium == this->serpentarium_)
     return;
-  this->active_ = v;
-  // Entering: the snake spawns on the first render tick. Leaving: the next
-  // erase pass restores the last frame's snake pixels.
-  // Score/best/deaths survive the switch in RAM.
-  this->body_.clear();
+  this->active_ = active;
+  this->serpentarium_ = serpentarium;
+  // Entering: the units spawn on the first render tick (update() rebuilds
+  // them whenever the unit count drifted from the expected one). Leaving:
+  // the next erase pass restores the last frame's snake pixels.
+  // best/deaths survive the switch in RAM.
+  this->units_.clear();
   this->food_ = SNAKE_NO_FOOD;
-  this->dead_until_ms_ = 0;  // cancel a running death hold
-  this->gnaw_until_ms_ = 0;  // ... and a running gnaw strain
+  this->round_over_ = false;  // cancel a running round-over freeze
+  this->round_until_ms_ = 0;
   // sink_ is wired in setup() — the restored Screensaver Mode select fires
   // on_value during its own setup (DATA priority), which runs BEFORE the
   // facade's setup (AFTER_CONNECTION). Nothing to clear then: the message
   // slot is empty until the first render tick anyway.
   if (this->sink_ != nullptr)
     this->sink_->clear_status_message();  // ... and its overlay text
+}
+
+void SnakeLayer::set_count(int v) {
+  // Slider range is 2-10; clamp defensively. A change while the serpentarium
+  // is active rebuilds the units and restarts the round on the next render
+  // tick. Single mode ignores it until the mode is entered.
+  if (v < 2)
+    v = 2;
+  if (v > (int) SNAKE_MAX_UNITS)
+    v = (int) SNAKE_MAX_UNITS;
+  this->snake_count_ = v;
+  if (this->serpentarium_)
+    this->units_.clear();
 }
 
 void SnakeLayer::set_speed(float px_per_s) {
@@ -137,10 +176,12 @@ void SnakeLayer::set_speed(float px_per_s) {
 void SnakeLayer::set_color(const std::string &v) {
   // "gray": monochrome body gradient (SNAKE_GRAY_V at the neck -> 60% at the
   // tail, head stays white). "sim": flat magenta classification colors for the
-  // host-side simulator. Anything else ("rainbow" and unknown values) keeps
-  // the hue-drifting gradient.
+  // host-side simulator. "random": a solid vivid hue per snake from the
+  // shuffled pool (SNAKE_RANDOM_HUES). Anything else ("rainbow" and unknown
+  // values) keeps the hue-drifting gradient.
   this->gray_ = (v == "gray");
   this->sim_ = (v == "sim");
+  this->random_ = (v == "random");
 }
 
 void SnakeLayer::set_growth(int v) {
@@ -152,143 +193,162 @@ void SnakeLayer::set_growth(int v) {
   this->growth_ = v;
 }
 
-bool SnakeLayer::body_at_(uint16_t idx) const {
-  return this->occ_ != nullptr && test_bit(this->occ_.get(), (int) idx);
-}
-
 void SnakeLayer::update(std::vector<Pixel> &pixels) {
-  if (!this->active_ || this->occ_ == nullptr)
+  if (!this->active_ || this->occ_any_ == nullptr)
     return;
   // Expire healed gnaw holes (same cadence as BallLayer's breakout holes)
   if (this->destruct_ != nullptr)
     this->destruct_->heal_destroyed(millis());
-  if (this->body_.empty()) {
-    this->reset_();
-    if (this->body_.empty())
-      return;  // no free cell on the whole panel — retry on later ticks
-    this->last_step_ms_ = millis();
+
+  // (Re)build the units whenever the count drifted from the expected one —
+  // after a mode switch, a Serpentarium Snakes change, or the first tick
+  // after setup() (the restored select/number fire before the facade's
+  // setup(), so the spawn happens here)
+  const size_t expected = this->serpentarium_ ? (size_t) this->snake_count_ : 1;
+  if (this->units_.size() != expected) {
+    this->build_units_(expected);
+    this->reset_round_();
+    if (this->units_.empty())
+      return;
   }
 
-  // Death hold: the body is frozen dark red (drawn below), no stepping.
+  if (this->serpentarium_)
+    this->update_serpentarium_(pixels);
+  else
+    this->update_single_(pixels);
+}
+
+void SnakeLayer::update_single_(std::vector<Pixel> &pixels) {
+  SnakeUnit &s = this->units_[0];
+  if (s.body_.empty()) {
+    this->reset_round_();
+    if (s.body_.empty())
+      return;  // no free cell on the whole panel — retry on later ticks
+  }
+
+  // Death hold: the body is frozen dark red (drawn by draw_), no stepping.
   // The respawn happens once the hold expires.
-  if (this->dead_until_ms_ != 0) {
-    if ((int32_t) (millis() - this->dead_until_ms_) < 0) {
-      const int w = this->panel_w_;
-      for (uint16_t pos : this->body_) {
-        pixels.push_back({(int16_t) (pos % w), (int16_t) (pos / w),
-                          (uint8_t) (255 * SNAKE_DEAD_V), 0, 0});
-      }
+  if (s.dead_until_ms_ != 0) {
+    if ((int32_t) (millis() - s.dead_until_ms_) < 0) {
+      this->draw_(pixels);
       return;
     }
-    this->dead_until_ms_ = 0;
-    this->reset_();
+    s.dead_until_ms_ = 0;
+    this->reset_round_();
     this->sink_->clear_status_message();  // death overlay done — back to custom text
-    if (this->body_.empty())
+    if (s.body_.empty())
       return;  // no free cell — retry on later ticks
-    this->last_step_ms_ = millis();
   }
 
+  this->step_unit_(s, SNAKE_STEP_CATCHUP_MAX);
+  this->draw_(pixels);
+}
+
+void SnakeLayer::update_serpentarium_(std::vector<Pixel> &pixels) {
+  // Round-over freeze: the winner stands still (nothing crawls on a draw)
+  // while the result shows on the bottom widget; then a full respawn
+  if (this->round_over_) {
+    if ((int32_t) (millis() - this->round_until_ms_) >= 0) {
+      this->round_over_ = false;
+      if (this->sink_ != nullptr)
+        this->sink_->clear_status_message();
+      this->reset_round_();
+    }
+    this->draw_(pixels);
+    return;
+  }
+
+  // One step budget per unit per tick; the processing order rotates every
+  // render tick so no snake systematically wins food races
+  const size_t n = this->units_.size();
+  const size_t start = this->rotate_++ % n;
+  for (size_t k = 0; k < n; k++) {
+    SnakeUnit &s = this->units_[(start + k) % n];
+    if (!s.alive_ || s.body_.empty())
+      continue;  // corpse or inert (scratch allocation failed)
+    this->step_unit_(s, 1);  // one step per snake per tick — see step_unit_
+    if (this->alive_count_() <= 1) {
+      this->end_round_();
+      break;
+    }
+  }
+  this->draw_(pixels);
+}
+
+void SnakeLayer::step_unit_(SnakeUnit &s, int max_due) {
   // Ram (gnaw strain): the snake stands in front of the glyph it is about to
-  // breach — no stepping while the timer runs (the waves are drawn below).
-  // When the timer expires the stored step commits in this tick: commit_step_
-  // re-checks glyph_at_ (a redraw may have cleared the cell meanwhile — then
-  // it just steps without destroying) and moves the body. Pacing restarts
-  // fresh, so the pause never spawns a catch-up burst.
-  if (this->gnaw_until_ms_ != 0) {
-    if ((int32_t) (millis() - this->gnaw_until_ms_) >= 0) {
-      uint16_t target = this->gnaw_target_;
-      this->gnaw_until_ms_ = 0;
-      this->commit_step_(target);
-      this->last_step_ms_ = millis();
-    }
-  } else {
-    // Step pacing: accumulate steps due (interval can be shorter than the
-    // 20ms render tick), capped so a pause never spawns a catch-up burst. A
-    // ram strain started mid-series stops the rest of the series.
-    uint32_t now = millis();
-    uint32_t interval = this->interval_ms_;
-    if (interval < 1)
-      interval = 1;
-    int due = (int) ((now - this->last_step_ms_) / interval);
-    if (due > 8)
-      due = 8;
-    bool died = false;
-    for (int s = 0; s < due && !died && this->gnaw_until_ms_ == 0; s++) {
-      this->last_step_ms_ += interval;
-      died = !this->step_once_();
-    }
-    if (died) {
-      // Fresh snake gets a full interval before its first step
-      this->last_step_ms_ = now;
-    }
+  // breach — no stepping while the timer runs (the waves are drawn in
+  // draw_()). When the timer expires the stored step commits in this tick:
+  // finish_gnaw_ re-validates it (another serpentarium snake may have taken
+  // the target cell meanwhile) and commit_step_ re-checks glyph_at_ (a
+  // redraw may have cleared the cell meanwhile — then it just steps without
+  // destroying). Pacing restarts fresh, so the pause never spawns a
+  // catch-up burst.
+  if (s.gnaw_until_ms_ != 0) {
+    if ((int32_t) (millis() - s.gnaw_until_ms_) >= 0)
+      this->finish_gnaw_(s);
+    return;
   }
+  // Step pacing: accumulate steps due (interval can be shorter than the
+  // 20ms render tick), capped at `max_due` so a pause never spawns a
+  // catch-up burst. The cap is also the render-loop's survival bound: when
+  // ticks run slow, the accrued debt would otherwise pin every snake at the
+  // cap and keep the tick slow forever (5 snakes × 8 burst steps cratered
+  // the device to ~5 fps). The serpentarium passes 1: the AI work per tick
+  // is hard-bounded at one step per snake and the game slows down gracefully
+  // instead (effective speed saturates at the tick rate, ~50 px/s). A ram
+  // strain started mid-series stops the rest of the series.
+  uint32_t now = millis();
+  uint32_t interval = this->interval_ms_;
+  if (interval < 1)
+    interval = 1;
+  int due = (int) ((now - s.last_step_ms_) / interval);
+  if (due > max_due)
+    due = max_due;
+  bool died = false;
+  for (int k = 0; k < due && !died && s.gnaw_until_ms_ == 0; k++) {
+    s.last_step_ms_ += interval;
+    died = !this->step_once_(s);
+  }
+  if (died) {
+    // Fresh snake gets a full interval before its first step
+    s.last_step_ms_ = now;
+  }
+}
 
-  // Draw the current state every render tick (pixels is rebuilt each tick
-  // by the facade). Food first — the body wins shared pixels. (The dead body
-  // is drawn early in the death-hold branch above.)
-  const int w = this->panel_w_;
-  if (this->food_ != SNAKE_NO_FOOD)
-    pixels.push_back({(int16_t) (this->food_ % w), (int16_t) (this->food_ / w), 255, 0, 0});
-  const size_t n = this->body_.size();
-  for (size_t i = 0; i < n; i++) {
-    // Gradient body: hue drifts +7 deg per step, segments fan out +60 deg
-    // head to tail, saturation and value fall off toward the tail; the head
-    // is plain white. Gray mode ("Snake Color" select): s = 0 makes
-    // hsv_to_rgb a pure grayscale with the same value falloff. Sim mode:
-    // flat magenta body, brighter magenta head (classification colors).
-    uint8_t r, g, b;
-    if (this->sim_) {
-      r = (i == 0) ? 255 : SNAKE_SIM_BODY_V;
-      g = 0;
-      b = r;
-    } else {
-      float t = (float) i / (float) n;
-      float hue = std::fmod(this->hue_ + t * 60.0f, 360.0f);
-      float sat = 1.0f - t * 0.4f;
-      float val = 1.0f - t * 0.4f;
-      if (this->gray_) {
-        sat = 0.0f;
-        val = SNAKE_GRAY_V * (1.0f - t * 0.4f);
-      }
-      if (i == 0) {
-        sat = 0.0f;
-        val = 1.0f;
-      }
-      hsv_to_rgb(hue, sat, val, r, g, b);
-    }
-    // Ram strain: bright spots roll from the head toward the tail (segment
-    // i lights up while ((i - phase) mod spacing) < width). Sim mode keeps
-    // its flat classification colors — the host parser matches exact words.
-    if (this->gnaw_until_ms_ != 0 && !this->sim_) {
-      int phase = (int) ((millis() - this->gnaw_start_ms_) / SNAKE_WAVE_STEP_MS);
-      int k = ((int) i - phase) % SNAKE_WAVE_SPACING;
-      if (k < 0)
-        k += SNAKE_WAVE_SPACING;
-      if (k < SNAKE_WAVE_WIDTH) {
-        r = (uint8_t) ((r + 255) / 2);
-        g = (uint8_t) ((g + 255) / 2);
-        b = (uint8_t) ((b + 255) / 2);
-      }
-    }
-    uint16_t pos = this->body_[i];
-    pixels.push_back({(int16_t) (pos % w), (int16_t) (pos / w), r, g, b});
+void SnakeLayer::finish_gnaw_(SnakeUnit &s) {
+  uint16_t target = s.gnaw_target_;
+  s.gnaw_until_ms_ = 0;
+  // The 1s strain is a vulnerable window: re-validate the stored step
+  // against the world as it is NOW. Another serpentarium snake may have
+  // occupied the target cell (the head would slam into it) or boxed the
+  // head in (the stored step would seal it) — either way the gnawing snake
+  // dies instead of committing. In single mode there are no other snakes
+  // and the body did not move while straining, so the re-check trivially
+  // reproduces the plan-time verdict.
+  if (this->any_body_at_(target) || !this->step_safe_(s, target)) {
+    this->die_(s, "snake");
+    return;
   }
+  this->commit_step_(s, target);
+  s.last_step_ms_ = millis();
 }
 
 // One step: the AI picks the next cell (tier planner + safety gate, or the
 // unwind fallback); a free cell is stepped onto immediately, a glyph starts
-// the ram strain instead. Returns false if the snake died (already reset by
-// die_).
-bool SnakeLayer::step_once_() {
+// the ram strain instead. Returns false if the snake died (already handled
+// by die_).
+bool SnakeLayer::step_once_(SnakeUnit &s) {
   const int w = this->panel_w_;
-  uint16_t head = this->body_[0];
+  uint16_t head = s.body_[0];
   uint16_t next;
   Plan plan =
-      (this->food_ == SNAKE_NO_FOOD) ? Plan::None : this->plan_step_(head, this->food_, next);
+      (this->food_ == SNAKE_NO_FOOD) ? Plan::None : this->plan_step_(s, head, this->food_, next);
   if (plan == Plan::None) {
-    // No legal step: the head is sealed by its own body and the panel
-    // border. Classify the death cause: own body vs border-only.
-    bool self = false;
+    // No legal step: the head is sealed. Classify the death cause: another
+    // snake or a corpse adjacent = "snake" (serpentarium), own body = "self",
+    // border-only = "wall".
+    bool self = false, other = false;
     static const int8_t DX[4] = {1, -1, 0, 0};
     static const int8_t DY[4] = {0, 0, 1, -1};
     int hx = head % w;
@@ -298,30 +358,32 @@ bool SnakeLayer::step_once_() {
       int ny = hy + DY[i];
       if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
         continue;
-      if (this->body_at_((uint16_t) (ny * w + nx))) {
+      uint16_t nb = (uint16_t) (ny * w + nx);
+      if (this->own_body_at_(s, nb))
         self = true;
-        break;
-      }
+      else if (this->any_body_at_(nb))
+        other = true;
     }
-    this->die_(self ? "self" : "wall");
+    this->die_(s, other ? "snake" : (self ? "self" : "wall"));
     return false;
   }
 
   // Ram: the chosen cell is terrain — do not step yet. The snake strains in
   // front of it for SNAKE_GNAW_MS (bright waves along the body, drawn in
-  // update()), then the stored step commits when the strain timer expires.
+  // draw_()), then the stored step commits when the strain timer expires.
   // The move was planned and tail-safety-checked; the body does not move
-  // while straining, so the decision stays valid. Without a destruction
-  // tracker the ram cannot produce a hole — step straight through like the
-  // old behavior (unreachable in practice: setup() always wires it).
+  // while straining, so the decision stays valid (and is re-validated in
+  // finish_gnaw_ when the strain ends). Without a destruction tracker the
+  // ram cannot produce a hole — step straight through like the old behavior
+  // (unreachable in practice: setup() always wires it).
   if (this->destruct_ != nullptr && this->glyph_at_(next)) {
-    this->gnaw_target_ = next;
-    this->gnaw_start_ms_ = millis();
-    this->gnaw_until_ms_ = this->gnaw_start_ms_ + SNAKE_GNAW_MS;
+    s.gnaw_target_ = next;
+    s.gnaw_start_ms_ = millis();
+    s.gnaw_until_ms_ = s.gnaw_start_ms_ + SNAKE_GNAW_MS;
     return true;
   }
 
-  this->commit_step_(next);
+  this->commit_step_(s, next);
   return true;
 }
 
@@ -333,95 +395,265 @@ bool SnakeLayer::step_once_() {
 // out of step_once_ so the ram-strain completion in update() commits the
 // stored step the same way — with the re-check built in: a cell that stopped
 // being terrain while the snake strained is just stepped onto.
-void SnakeLayer::commit_step_(uint16_t next) {
+void SnakeLayer::commit_step_(SnakeUnit &s, uint16_t next) {
   const int w = this->panel_w_;
   if (this->destruct_ != nullptr && this->glyph_at_(next))
     this->destruct_->destroy_area(next % w, next / w, next % w, next / w);
 
-  this->body_.insert(this->body_.begin(), next);
-  set_bit(this->occ_.get(), (int) next, true);
+  s.body_.insert(s.body_.begin(), next);
+  set_bit(s.occ_.get(), (int) next, true);
+  set_bit(this->occ_any_.get(), (int) next, true);
   if (next == this->food_) {
-    this->score_++;
-    this->growth_pending_ += this->growth_ - 1;
+    s.score_++;
+    s.growth_pending_ += this->growth_ - 1;
     this->spawn_food_();
-  } else if (this->growth_pending_ > 0) {
+  } else if (s.growth_pending_ > 0) {
     // Growth in progress: the tail stays — the body gains one segment per
     // step until the pending growth is used up
-    this->growth_pending_--;
+    s.growth_pending_--;
   } else {
-    uint16_t tail = this->body_.back();
-    this->body_.pop_back();
-    set_bit(this->occ_.get(), (int) tail, false);
+    uint16_t tail = s.body_.back();
+    s.body_.pop_back();
+    set_bit(s.occ_.get(), (int) tail, false);
+    set_bit(this->occ_any_.get(), (int) tail, false);
   }
-  this->hue_ = std::fmod(this->hue_ + 7.0f, 360.0f);
+  // Hue drift: +7 deg per step, the rainbow "living gradient". Random mode
+  // skips it — the solid per-snake hue stays constant for the snake's life.
+  if (!this->random_)
+    s.hue_ = std::fmod(s.hue_ + 7.0f, 360.0f);
 }
 
-void SnakeLayer::die_(const char *reason) {
+void SnakeLayer::die_(SnakeUnit &s, const char *reason) {
   this->deaths_++;
-  if (this->score_ > this->best_)
-    this->best_ = this->score_;
+  if (s.score_ > this->best_)
+    this->best_ = s.score_;
   std::snprintf(this->death_reason_, sizeof(this->death_reason_), "%s", reason);
-  ESP_LOGI(TAG, "snake died (%s): score=%d, best=%d, deaths=%d", reason, this->score_,
+  s.growth_pending_ = 0;
+  s.gnaw_until_ms_ = 0;  // a corpse must not keep straining
+  if (this->serpentarium_) {
+    // Instant elimination: the body stays dark red and remains a wall (its
+    // occupancy bits stay set in occ_any_) until the round ends. No hold,
+    // no overlay text — the battle continues without this snake.
+    s.alive_ = false;
+    ESP_LOGI(TAG, "serpentarium: snake %d died (%s), score=%d, alive=%d",
+             this->unit_index_(&s) + 1, reason, s.score_, this->alive_count_());
+    return;
+  }
+  ESP_LOGI(TAG, "snake died (%s): score=%d, best=%d, deaths=%d", reason, s.score_,
            this->best_, this->deaths_);
-  // Freeze the body dark red for the death hold; the respawn (reset_)
+  // Freeze the body dark red for the death hold; the respawn (reset_round_)
   // happens in update() once the hold expires
-  this->dead_until_ms_ = millis() + SNAKE_DEATH_HOLD_MS;
-  this->growth_pending_ = 0;
-  this->gnaw_until_ms_ = 0;  // unreachable while straining, cleared for symmetry
+  s.dead_until_ms_ = millis() + SNAKE_DEATH_HOLD_MS;
   // Publish the death overlay text via the status message slot (the YAML
   // layer renders it on the bottom widget); cleared on respawn
-  this->sink_->set_status_message("score %d, reason: %s", this->score_, reason);
+  this->sink_->set_status_message("score %d, reason: %s", s.score_, reason);
 }
 
-void SnakeLayer::reset_() {
+void SnakeLayer::end_round_() {
+  this->round_over_ = true;
+  this->round_until_ms_ = millis() + SNAKE_ROUND_HOLD_MS;
+  int winner = -1;
+  for (size_t i = 0; i < this->units_.size(); i++) {
+    const SnakeUnit &s = this->units_[i];
+    if (s.alive_ && !s.body_.empty())
+      winner = (int) i;
+  }
+  for (SnakeUnit &s : this->units_)
+    s.gnaw_until_ms_ = 0;  // the freeze must not keep rendering strain waves
+  // Winner announcement on the status slot (the YAML layer renders it on the
+  // bottom widget); cleared on the round respawn
+  if (this->sink_ != nullptr) {
+    if (winner >= 0)
+      this->sink_->set_status_message("snake %d wins", winner + 1);
+    else
+      this->sink_->set_status_message("serpentarium: draw");
+  }
+  ESP_LOGI(TAG, "serpentarium round over: winner=%d", winner + 1);
+}
+
+int SnakeLayer::alive_count_() const {
+  int n = 0;
+  for (const SnakeUnit &s : this->units_) {
+    if (s.alive_ && !s.body_.empty())
+      n++;
+  }
+  return n;
+}
+
+void SnakeLayer::build_units_(size_t n) {
+  const size_t total = (size_t) this->panel_w_ * (size_t) this->panel_h_;
+  this->units_.clear();
+  this->units_.resize(n);
+  // Packed cell positions must fit uint16_t and never collide with the
+  // SNAKE_NO_FOOD sentinel (same guard as the layer scratch in setup())
+  if (total >= 0xFFFF)
+    return;
+  for (SnakeUnit &s : this->units_) {
+    s.occ_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total + 7) / 8));
+    if (s.occ_ != nullptr)
+      std::memset(s.occ_.get(), 0, (total + 7) / 8);
+  }
+}
+
+void SnakeLayer::reset_round_() {
   const int w = this->panel_w_;
   const int total = w * this->panel_h_;
-  this->score_ = 0;
   this->food_ = SNAKE_NO_FOOD;
-  this->growth_pending_ = 0;
-  this->gnaw_until_ms_ = 0;
-  this->body_.clear();
-  if (this->occ_ == nullptr)
+  this->round_over_ = false;
+  this->round_until_ms_ = 0;
+  if (this->occ_any_ == nullptr)
     return;
-  std::memset(this->occ_.get(), 0, ((size_t) total + 7) / 8);
+  std::memset(this->occ_any_.get(), 0, ((size_t) total + 7) / 8);
 
-  // The body is empty at this point, so any cell goes — prefer a black one
-  // (a glyph under the freshly spawned head would look dirty); before the
-  // first background snapshot every cell reads as black anyway
-  uint16_t head = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
-  for (int i = 0; i < 1000; i++) {
-    uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
-    if (!this->glyph_at_(idx)) {
-      head = idx;
-      break;
+  // Random color mode: work on a copy of the vivid hue pool, Fisher-Yates
+  // shuffled every round — each snake takes the next slot (distinct hues,
+  // two snakes never look alike); single mode takes pool[0], so every
+  // respawn re-rolls the color
+  float hue_pool[SNAKE_MAX_UNITS];
+  std::memcpy(hue_pool, SNAKE_RANDOM_HUES, sizeof(hue_pool));
+  if (this->random_) {
+    for (size_t i = SNAKE_MAX_UNITS; i > 1; i--) {
+      size_t j = (size_t) rand_int(0, (int) i - 1);
+      std::swap(hue_pool[i - 1], hue_pool[j]);
     }
   }
-  this->body_.push_back(head);
-  set_bit(this->occ_.get(), (int) head, true);
+
+  for (size_t i = 0; i < this->units_.size(); i++) {
+    SnakeUnit &s = this->units_[i];
+    s.score_ = 0;
+    s.growth_pending_ = 0;
+    s.gnaw_until_ms_ = 0;
+    s.gnaw_start_ms_ = 0;
+    s.dead_until_ms_ = 0;
+    s.alive_ = true;
+    s.body_.clear();
+    if (s.occ_ == nullptr)
+      continue;  // scratch allocation failed — this unit stays inert
+    std::memset(s.occ_.get(), 0, ((size_t) total + 7) / 8);
+    // Base hue: random mode takes the next slot of the shuffled vivid pool;
+    // single mode keeps the classic green start; the serpentarium spreads
+    // the snakes across the color wheel so they are tellable apart
+    if (this->random_)
+      s.hue_ = hue_pool[i];
+    else
+      s.hue_ = this->serpentarium_ ? (float) i * 360.0f / (float) this->units_.size() : 120.0f;
+    // The body is empty at this point, so any cell goes — prefer a black one
+    // (a glyph under the freshly spawned head would look dirty) that no other
+    // unit occupies; before the first background snapshot every cell reads as
+    // black anyway
+    uint16_t head = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+    for (int t = 0; t < 1000; t++) {
+      uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+      if (!this->any_body_at_(idx) && !this->glyph_at_(idx)) {
+        head = idx;
+        break;
+      }
+    }
+    s.body_.push_back(head);
+    set_bit(s.occ_.get(), (int) head, true);
+    set_bit(this->occ_any_.get(), (int) head, true);
+    s.last_step_ms_ = millis();
+  }
   this->spawn_food_();
 }
 
 void SnakeLayer::spawn_food_() {
   const int w = this->panel_w_;
   // Black cells only (bg word == 0): never on glyphs — inside letter cavities
-  // is fine (those cells are black). Fallback to any non-body cell when the
-  // body covers every black cell (degenerate); the AI can still gnaw its way
-  // to glyph-placed food
+  // is fine (those cells are black). Never on a snake body — any snake's, all
+  // units share the one food. Fallback to any non-body cell when the bodies
+  // cover every black cell (degenerate); the AI can still gnaw its way to
+  // glyph-placed food
   for (int i = 0; i < 1000; i++) {
     uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
-    if (!this->body_at_(idx) && !this->glyph_at_(idx)) {
+    if (!this->any_body_at_(idx) && !this->glyph_at_(idx)) {
       this->food_ = idx;
       return;
     }
   }
   for (int i = 0; i < 1000; i++) {
     uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
-    if (!this->body_at_(idx)) {
+    if (!this->any_body_at_(idx)) {
       this->food_ = idx;
       return;
     }
   }
-  this->food_ = SNAKE_NO_FOOD;  // board full of body — die on the next step
+  this->food_ = SNAKE_NO_FOOD;  // board full of bodies — the snakes die on their next steps
+}
+
+void SnakeLayer::draw_(std::vector<Pixel> &pixels) {
+  const int w = this->panel_w_;
+  // Food first — the body wins shared pixels. Not drawn during the
+  // single-mode death hold or the serpentarium round-over freeze (the game
+  // is over in both cases; the old death-hold branch returned before the
+  // food for the same reason). (The dead body is drawn below in dark red.)
+  const bool hold =
+      this->round_over_ ||
+      (!this->serpentarium_ && !this->units_.empty() && this->units_[0].dead_until_ms_ != 0);
+  if (!hold && this->food_ != SNAKE_NO_FOOD)
+    pixels.push_back({(int16_t) (this->food_ % w), (int16_t) (this->food_ / w), 255, 0, 0});
+  for (SnakeUnit &s : this->units_) {
+    // Single mode: dark red while the death hold runs. Serpentarium: dark
+    // red forever (the corpse stays until the round ends).
+    const bool dead = this->serpentarium_ ? !s.alive_ : (s.dead_until_ms_ != 0);
+    const size_t n = s.body_.size();
+    for (size_t i = 0; i < n; i++) {
+      // Gradient body: hue drifts +7 deg per step, segments fan out +60 deg
+      // head to tail, saturation and value fall off toward the tail. The
+      // head is plain white in single mode; in the serpentarium it is the
+      // snake's own bright color (its hue at full saturation/value) so the
+      // snakes are tellable apart. Gray mode ("Snake Color" select): s = 0
+      // makes hsv_to_rgb a pure grayscale with the same value falloff, heads
+      // stay white. Random mode: solid hue per snake — no fan, no drift,
+      // saturation stays 1 and only the brightness falls toward the tail.
+      // Sim mode: flat magenta body, brighter magenta head
+      // (classification colors).
+      uint8_t r, g, b;
+      if (dead) {
+        r = (uint8_t) (255 * SNAKE_DEAD_V);
+        g = 0;
+        b = 0;
+      } else if (this->sim_) {
+        r = (i == 0) ? 255 : SNAKE_SIM_BODY_V;
+        g = 0;
+        b = r;
+      } else {
+        float t = (float) i / (float) n;
+        float hue = std::fmod(s.hue_ + t * 60.0f, 360.0f);
+        float sat = 1.0f - t * 0.4f;
+        float val = 1.0f - t * 0.4f;
+        if (this->gray_) {
+          sat = 0.0f;
+          val = SNAKE_GRAY_V * (1.0f - t * 0.4f);
+        } else if (this->random_) {
+          hue = s.hue_;
+          sat = 1.0f;
+          val = 1.0f - t * 0.4f;
+        }
+        if (i == 0) {
+          sat = (!this->gray_ && this->serpentarium_) ? 1.0f : 0.0f;
+          val = 1.0f;
+        }
+        hsv_to_rgb(hue, sat, val, r, g, b);
+      }
+      // Ram strain: bright spots roll from the head toward the tail (segment
+      // i lights up while ((i - phase) mod spacing) < width). Sim mode keeps
+      // its flat classification colors — the host parser matches exact words.
+      if (!dead && s.gnaw_until_ms_ != 0 && !this->sim_) {
+        int phase = (int) ((millis() - s.gnaw_start_ms_) / SNAKE_WAVE_STEP_MS);
+        int k = ((int) i - phase) % SNAKE_WAVE_SPACING;
+        if (k < 0)
+          k += SNAKE_WAVE_SPACING;
+        if (k < SNAKE_WAVE_WIDTH) {
+          r = (uint8_t) ((r + 255) / 2);
+          g = (uint8_t) ((g + 255) / 2);
+          b = (uint8_t) ((b + 255) / 2);
+        }
+      }
+      uint16_t pos = s.body_[i];
+      pixels.push_back({(int16_t) (pos % w), (int16_t) (pos / w), r, g, b});
+    }
+  }
 }
 
 }  // namespace esphome::weather_station

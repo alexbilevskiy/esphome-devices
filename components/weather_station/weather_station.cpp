@@ -174,14 +174,16 @@ void WeatherStation::set_screensaver_mode(const std::string &v) {
   bool active = (v == "bouncing balls" || v == "breakout" || v == "pixel bounce");
   bool breakout = (v == "breakout");
   bool pixel_collisions = (v == "breakout" || v == "pixel bounce");
-  bool snake = (v == "snake");
+  bool snake = (v == "snake" || v == "serpentarium");
+  bool serpentarium = (v == "serpentarium");
   // Any mode switch starts with a clean screen: holes heal on the next
   // LVGL snapshot (bg_ is rewritten from it in full)
   if (active != this->balls_.active() || breakout != this->balls_.breakout_mode() ||
-      pixel_collisions != this->balls_.pixel_collisions() || snake != this->snake_.active())
+      pixel_collisions != this->balls_.pixel_collisions() || snake != this->snake_.active() ||
+      serpentarium != this->snake_.serpentarium())
     this->destruct_.clear_destroyed();
   this->balls_.set_mode(active, breakout, pixel_collisions);
-  this->snake_.set_active(snake);
+  this->snake_.set_mode(snake, serpentarium);
   this->balls_.note_enabled(active);
 }
 

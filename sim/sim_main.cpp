@@ -69,34 +69,43 @@ struct SimStatus : StatusSink {
 };
 
 // State injection + read access: protected members of SnakeLayer are visible
-// to the derived class. The component itself stays untouched.
+// to the derived class. The component itself stays untouched. The layer now
+// keeps per-snake state in SnakeUnit instances (single mode = units_[0]) plus
+// a layer-wide occupancy bitmap (occ_any_) the AI treats as the wall map —
+// inject() writes both.
 class SimSnake : public SnakeLayer {
  public:
   void inject(const std::vector<uint16_t> &body, uint16_t food) {
+    this->build_units_(1);  // single mode: exactly one unit, built on demand
+    SnakeUnit &s = this->units_[0];
     const int total = this->panel_w_ * this->panel_h_;
-    this->body_ = body;
-    std::memset(this->occ_.get(), 0, ((size_t) total + 7) / 8);
-    for (uint16_t idx : body)
-      set_bit(this->occ_.get(), (int) idx, true);
+    s.body_ = body;
+    std::memset(s.occ_.get(), 0, ((size_t) total + 7) / 8);
+    std::memset(this->occ_any_.get(), 0, ((size_t) total + 7) / 8);
+    for (uint16_t idx : body) {
+      set_bit(s.occ_.get(), (int) idx, true);
+      set_bit(this->occ_any_.get(), (int) idx, true);
+    }
+    s.growth_pending_ = 0;
+    s.dead_until_ms_ = 0;
+    s.gnaw_until_ms_ = 0;
+    s.alive_ = true;
     this->food_ = food;
-    this->growth_pending_ = 0;
-    this->dead_until_ms_ = 0;
-    this->gnaw_until_ms_ = 0;
     std::snprintf(this->death_reason_, sizeof(this->death_reason_), "%s", "none");
-    this->last_step_ms_ = esphome::millis();
+    s.last_step_ms_ = esphome::millis();
   }
   void fresh() {
     this->set_active(false);
-    this->set_active(true);  // body cleared; the next update() respawns randomly
+    this->set_active(true);  // units cleared; the next update() respawns randomly
   }
   const std::vector<uint16_t> &body() const {
-    return this->body_;
+    return this->units_[0].body_;
   }
   uint16_t food() const {
     return this->food_;
   }
   int score() const {
-    return this->score_;
+    return this->units_[0].score_;
   }
   int best() const {
     return this->best_;

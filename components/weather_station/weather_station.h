@@ -83,6 +83,9 @@ class WeatherStation : public Component, public StatusSink {
   void set_snake_speed(float px_per_s) { this->snake_.set_speed(px_per_s); }
   void set_snake_color(const std::string &v) { this->snake_.set_color(v); }
   void set_snake_growth(int v) { this->snake_.set_growth(v); }
+  // Serpentarium snake count (2-10): a change while the serpentarium is
+  // active restarts the round on the next render tick
+  void set_snake_count(int v) { this->snake_.set_count(v); }
 
   // Screenshot HTTP server port (0 = disabled, the default). Serves the exact
   // panel state (background snapshot + overlay) as a PNG at

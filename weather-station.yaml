@@ -931,6 +931,7 @@ select:
       - "breakout"
       - "pixel bounce"
       - "snake"
+      - "serpentarium"
     initial_option: "none"
     restore_value: true
     optimistic: true
@@ -945,6 +946,7 @@ select:
       - "rainbow"
       - "gray"
       - "sim"
+      - "random"
     initial_option: "rainbow"
     restore_value: true
     optimistic: true
@@ -1067,6 +1069,19 @@ number:
     on_value:
       then:
         - lambda: id(ws).set_snake_growth((int) x);
+
+  - platform: template
+    name: "Serpentarium Snakes"
+    id: serpentarium_snakes
+    min_value: 2.0
+    max_value: 10.0
+    step: 1.0
+    initial_value: 5.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_snake_count((int) x);
 
   - platform: template
     name: "Curve Lux 1"
