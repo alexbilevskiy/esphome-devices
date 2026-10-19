@@ -81,6 +81,7 @@ class SimSnake : public SnakeLayer {
     this->food_ = food;
     this->growth_pending_ = 0;
     this->dead_until_ms_ = 0;
+    this->gnaw_until_ms_ = 0;
     std::snprintf(this->death_reason_, sizeof(this->death_reason_), "%s", "none");
     this->last_step_ms_ = esphome::millis();
   }

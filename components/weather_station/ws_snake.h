@@ -33,10 +33,13 @@ static constexpr size_t SNAKE_SEEDS_CAP = 1024;
 // the snake walks around them and only gnaws through terrain when it blocks
 // the way to the food — walking normally to the blocking wall first, then
 // breaching it with the minimal number of gnawed cells (never "straight
-// through" while a detour exists). Gnawed pixels are destroyed through the
+// through" while a detour exists). Gnawing is the "ram": before stepping
+// onto a glyph the snake stops in front of it and strains for one second —
+// bright waves roll along its body — then the pixel is destroyed through the
 // shared DestructionTracker (bg word zeroed, healed after Screensaver Heal
-// Time, re-applied across LVGL flushes — the same holes as breakout). The
-// snake's own body is always impassable. Food and the spawned head only land
+// Time, re-applied across LVGL flushes — the same holes as breakout) and the
+// head moves in. The snake's own body is always impassable. Food and the
+// spawned head only land
 // on black cells (bg word == 0 — inside letter cavities is fine). A coiled
 // snake unwinds: with no path to the food at all (its own body ring, no
 // terrain way through) it takes the largest reachable FREE area and drifts
@@ -92,9 +95,17 @@ class SnakeLayer {
   const char *death_reason() const { return this->death_reason_; }
 
  protected:
-  // One step: the AI picks the next cell, the body moves. Returns false if
-  // the snake died (already reset by die_)
+  // One step: the AI picks the next cell; a free cell is stepped onto
+  // immediately (commit_step_), a glyph starts the ram strain instead — the
+  // stored step commits when the strain timer expires in update(). Returns
+  // false if the snake died (already reset by die_)
   bool step_once_();
+  // Execute the already-chosen step into `next`: if the cell is terrain, its
+  // glyph pixel is destroyed first (bg word zeroed before the head moves in),
+  // then the body moves and eat/growth/hue apply. Split out of step_once_ so
+  // the ram-strain completion in update() commits the stored step the same
+  // way. Never dies (the move was planned and tail-safety-checked before).
+  void commit_step_(uint16_t next);
   // Death: freeze the body in place (drawn dark red, no stepping) for
   // SNAKE_DEATH_HOLD_MS, remember the reason and the score; the actual
   // respawn (reset_) happens in update() once the hold expires
@@ -161,6 +172,13 @@ class SnakeLayer {
   // slot for the same duration
   uint32_t dead_until_ms_{0};
   char death_reason_[12]{"none"};
+  // Ram (gnaw strain) state: while gnaw_until_ms_ is non-zero the snake
+  // stands before the glyph cell gnaw_target_ and strains (bright waves
+  // along the body, phase anchored at gnaw_start_ms_); the stored step
+  // commits when the timer expires. Cleared on mode switch, death and reset.
+  uint32_t gnaw_until_ms_{0};
+  uint16_t gnaw_target_{0};
+  uint32_t gnaw_start_ms_{0};
   // AI scratch: 1-bit body occupancy bitmap, 1-bit per-search visited map,
   // the BFS ring queue and the tier-planner glyph seed list (~8 KB at
   // 128x64 total). Allocated once in setup() and reused in place — no

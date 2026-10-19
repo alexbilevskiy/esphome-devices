@@ -16,6 +16,21 @@ static const uint32_t SNAKE_DEATH_HOLD_MS = 15000;
 // Dark red body color while dead (hsv: hue 0, sat 1, value 0.25)
 static const float SNAKE_DEAD_V = 0.25f;
 
+// Ram (gnaw strain): before stepping onto a glyph the snake stands still for
+// this long, then the pixel is destroyed and the stored step commits. Fixed
+// duration — the strain is a spectacle, not a pace change, so it does not
+// scale with Snake Speed.
+static const uint32_t SNAKE_GNAW_MS = 1000;
+// Strain wave: bright spots (a 50%-toward-white blend of the segment color)
+// roll from the head toward the tail — segment i lights up while
+// ((i - phase) mod SNAKE_WAVE_SPACING) < SNAKE_WAVE_WIDTH, phase advances
+// one cell per SNAKE_WAVE_STEP_MS. Over the 1 s strain a ~30-segment body
+// sees about four waves roll through. Not rendered in sim color mode (flat
+// classification colors, the host parser matches exact RGB565 words).
+static const uint32_t SNAKE_WAVE_STEP_MS = 40;
+static const int SNAKE_WAVE_SPACING = 6;
+static const int SNAKE_WAVE_WIDTH = 2;
+
 // Snake Color = "gray": body brightness at the neck (hsv value; s = 0 makes
 // hsv_to_rgb a pure grayscale). Brighter than the bottom widgets (80) and
 // dimmer than the clock (255); the gradient falls to 60% toward the tail
@@ -97,6 +112,7 @@ void SnakeLayer::set_active(bool v) {
   this->body_.clear();
   this->food_ = SNAKE_NO_FOOD;
   this->dead_until_ms_ = 0;  // cancel a running death hold
+  this->gnaw_until_ms_ = 0;  // ... and a running gnaw strain
   // sink_ is wired in setup() — the restored Screensaver Mode select fires
   // on_value during its own setup (DATA priority), which runs BEFORE the
   // facade's setup (AFTER_CONNECTION). Nothing to clear then: the message
@@ -172,23 +188,39 @@ void SnakeLayer::update(std::vector<Pixel> &pixels) {
     this->last_step_ms_ = millis();
   }
 
-  // Step pacing: accumulate steps due (interval can be shorter than the
-  // 20ms render tick), capped so a pause never spawns a catch-up burst
-  uint32_t now = millis();
-  uint32_t interval = this->interval_ms_;
-  if (interval < 1)
-    interval = 1;
-  int due = (int) ((now - this->last_step_ms_) / interval);
-  if (due > 8)
-    due = 8;
-  bool died = false;
-  for (int s = 0; s < due && !died; s++) {
-    this->last_step_ms_ += interval;
-    died = !this->step_once_();
-  }
-  if (died) {
-    // Fresh snake gets a full interval before its first step
-    this->last_step_ms_ = now;
+  // Ram (gnaw strain): the snake stands in front of the glyph it is about to
+  // breach — no stepping while the timer runs (the waves are drawn below).
+  // When the timer expires the stored step commits in this tick: commit_step_
+  // re-checks glyph_at_ (a redraw may have cleared the cell meanwhile — then
+  // it just steps without destroying) and moves the body. Pacing restarts
+  // fresh, so the pause never spawns a catch-up burst.
+  if (this->gnaw_until_ms_ != 0) {
+    if ((int32_t) (millis() - this->gnaw_until_ms_) >= 0) {
+      uint16_t target = this->gnaw_target_;
+      this->gnaw_until_ms_ = 0;
+      this->commit_step_(target);
+      this->last_step_ms_ = millis();
+    }
+  } else {
+    // Step pacing: accumulate steps due (interval can be shorter than the
+    // 20ms render tick), capped so a pause never spawns a catch-up burst. A
+    // ram strain started mid-series stops the rest of the series.
+    uint32_t now = millis();
+    uint32_t interval = this->interval_ms_;
+    if (interval < 1)
+      interval = 1;
+    int due = (int) ((now - this->last_step_ms_) / interval);
+    if (due > 8)
+      due = 8;
+    bool died = false;
+    for (int s = 0; s < due && !died && this->gnaw_until_ms_ == 0; s++) {
+      this->last_step_ms_ += interval;
+      died = !this->step_once_();
+    }
+    if (died) {
+      // Fresh snake gets a full interval before its first step
+      this->last_step_ms_ = now;
+    }
   }
 
   // Draw the current state every render tick (pixels is rebuilt each tick
@@ -224,14 +256,29 @@ void SnakeLayer::update(std::vector<Pixel> &pixels) {
       }
       hsv_to_rgb(hue, sat, val, r, g, b);
     }
+    // Ram strain: bright spots roll from the head toward the tail (segment
+    // i lights up while ((i - phase) mod spacing) < width). Sim mode keeps
+    // its flat classification colors — the host parser matches exact words.
+    if (this->gnaw_until_ms_ != 0 && !this->sim_) {
+      int phase = (int) ((millis() - this->gnaw_start_ms_) / SNAKE_WAVE_STEP_MS);
+      int k = ((int) i - phase) % SNAKE_WAVE_SPACING;
+      if (k < 0)
+        k += SNAKE_WAVE_SPACING;
+      if (k < SNAKE_WAVE_WIDTH) {
+        r = (uint8_t) ((r + 255) / 2);
+        g = (uint8_t) ((g + 255) / 2);
+        b = (uint8_t) ((b + 255) / 2);
+      }
+    }
     uint16_t pos = this->body_[i];
     pixels.push_back({(int16_t) (pos % w), (int16_t) (pos / w), r, g, b});
   }
 }
 
 // One step: the AI picks the next cell (tier planner + safety gate, or the
-// unwind fallback), the body moves. Returns false if the snake died (already
-// reset by die_).
+// unwind fallback); a free cell is stepped onto immediately, a glyph starts
+// the ram strain instead. Returns false if the snake died (already reset by
+// die_).
 bool SnakeLayer::step_once_() {
   const int w = this->panel_w_;
   uint16_t head = this->body_[0];
@@ -260,10 +307,34 @@ bool SnakeLayer::step_once_() {
     return false;
   }
 
-  // Gnawing: stepping onto terrain destroys that glyph pixel through the
-  // shared destruction tracker (bg word zeroed before the head moves in, so
-  // every erase/restore path and the AI itself see the hole from now on;
-  // healed after Screensaver Heal Time like breakout holes)
+  // Ram: the chosen cell is terrain — do not step yet. The snake strains in
+  // front of it for SNAKE_GNAW_MS (bright waves along the body, drawn in
+  // update()), then the stored step commits when the strain timer expires.
+  // The move was planned and tail-safety-checked; the body does not move
+  // while straining, so the decision stays valid. Without a destruction
+  // tracker the ram cannot produce a hole — step straight through like the
+  // old behavior (unreachable in practice: setup() always wires it).
+  if (this->destruct_ != nullptr && this->glyph_at_(next)) {
+    this->gnaw_target_ = next;
+    this->gnaw_start_ms_ = millis();
+    this->gnaw_until_ms_ = this->gnaw_start_ms_ + SNAKE_GNAW_MS;
+    return true;
+  }
+
+  this->commit_step_(next);
+  return true;
+}
+
+// Execute the already-chosen step into `next`: stepping onto terrain
+// destroys that glyph pixel first through the shared destruction tracker
+// (bg word zeroed before the head moves in, so every erase/restore path and
+// the AI itself see the hole from now on; healed after Screensaver Heal Time
+// like breakout holes), then the body moves and eat/growth/hue apply. Split
+// out of step_once_ so the ram-strain completion in update() commits the
+// stored step the same way — with the re-check built in: a cell that stopped
+// being terrain while the snake strained is just stepped onto.
+void SnakeLayer::commit_step_(uint16_t next) {
+  const int w = this->panel_w_;
   if (this->destruct_ != nullptr && this->glyph_at_(next))
     this->destruct_->destroy_area(next % w, next / w, next % w, next / w);
 
@@ -283,7 +354,6 @@ bool SnakeLayer::step_once_() {
     set_bit(this->occ_.get(), (int) tail, false);
   }
   this->hue_ = std::fmod(this->hue_ + 7.0f, 360.0f);
-  return true;
 }
 
 void SnakeLayer::die_(const char *reason) {
@@ -297,6 +367,7 @@ void SnakeLayer::die_(const char *reason) {
   // happens in update() once the hold expires
   this->dead_until_ms_ = millis() + SNAKE_DEATH_HOLD_MS;
   this->growth_pending_ = 0;
+  this->gnaw_until_ms_ = 0;  // unreachable while straining, cleared for symmetry
   // Publish the death overlay text via the status message slot (the YAML
   // layer renders it on the bottom widget); cleared on respawn
   this->sink_->set_status_message("score %d, reason: %s", this->score_, reason);
@@ -308,6 +379,7 @@ void SnakeLayer::reset_() {
   this->score_ = 0;
   this->food_ = SNAKE_NO_FOOD;
   this->growth_pending_ = 0;
+  this->gnaw_until_ms_ = 0;
   this->body_.clear();
   if (this->occ_ == nullptr)
     return;
