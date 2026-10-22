@@ -28,6 +28,8 @@ void WeatherStation::setup() {
   this->balls_.setup(this->panel_.width(), this->panel_.height(), &this->panel_, &this->destruct_);
   this->snake_.setup(this->panel_.width(), this->panel_.height(), &this->panel_, this,
                      &this->destruct_);
+  this->line_buf_ = std::unique_ptr<uint16_t[]>(
+      (uint16_t *) alloc_big(this->panel_.width() * sizeof(uint16_t)));
   this->pixels_.reserve(256);
   this->prev_pixels_.reserve(256);
   this->last_render_ms_ = millis() - 20;  // first render tick fires immediately
@@ -92,6 +94,8 @@ void WeatherStation::render_() {
   // Compute the new frame first. Push order is fixed: sky → water →
   // airborne drops → balls → snake, so on shared pixels the later write
   // wins.
+  const int w = this->panel_.width();
+  const int h = this->panel_.height();
   this->pixels_.clear();
   const std::vector<Pixel> &sky_pixels = this->sky_.pixels();
   this->pixels_.insert(this->pixels_.end(), sky_pixels.begin(), sky_pixels.end());
@@ -120,19 +124,46 @@ void WeatherStation::render_() {
         continue;
       set_bit(seen, (int) ((size_t) p.y * (size_t) this->panel_.width() + p.x), true);
     }
+    // Collect the truly-vanished pixels for the run-batched restore below
+    this->erase_scratch_.clear();
     for (const auto &p : this->prev_pixels_) {
       if (p.x < 0 || p.x >= this->panel_.width() || p.y < 0 || p.y >= this->panel_.height())
         continue;
       size_t idx = (size_t) p.y * (size_t) this->panel_.width() + p.x;
       if (test_bit(seen, (int) idx))
         continue;  // still alive this frame — overwritten in place below
-      // Truly gone: restore the background snapshot word
-      this->panel_.draw_pixel_raw(p.x, p.y, this->panel_.bg_word(idx));
+      this->erase_scratch_.push_back(p);
     }
     for (const auto &p : this->pixels_) {
       if (p.x < 0 || p.x >= this->panel_.width() || p.y < 0 || p.y >= this->panel_.height())
         continue;
       set_bit(seen, (int) ((size_t) p.y * (size_t) this->panel_.width() + p.x), false);
+    }
+    // Run-batched restore of the vanished pixels: background snapshot words,
+    // one draw_pixels_at per run of consecutive same-row cells (the per-pixel
+    // driver-call overhead dominated the erase pass at ~1000 overlay pixels).
+    // The order matches the old per-pixel loop.
+    if (this->line_buf_ != nullptr) {
+      const std::vector<Pixel> &erased = this->erase_scratch_;
+      const size_t n = erased.size();
+      size_t i = 0;
+      while (i < n) {
+        const int y = erased[i].y;
+        const int x0 = erased[i].x;
+        const size_t start = i;
+        size_t len = 1;
+        i++;
+        while (i < n && erased[i].y == y && erased[i].x == x0 + (int) len)
+          len++, i++;
+        for (size_t k = 0; k < len; k++)
+          this->line_buf_[k] =
+              this->panel_.bg_word((size_t) erased[start + k].y * (size_t) w + erased[start + k].x);
+        this->panel_.draw_pixels_raw(x0, y, this->line_buf_.get(), (int) len);
+      }
+    } else {
+      for (const auto &p : this->erase_scratch_)
+        this->panel_.draw_pixel_raw(p.x, p.y,
+                                    this->panel_.bg_word((size_t) p.y * (size_t) w + p.x));
     }
   }
 
@@ -140,9 +171,34 @@ void WeatherStation::render_() {
   // pixels present in both frames this is an in-place overwrite, for fresh
   // pixels a plain draw. Drawn AFTER the erase pass so a vanished pixel's
   // restore never races a fresh pixel landing on the same cell in one tick
-  // (the fresh color wins).
-  for (const auto &p : this->pixels_) {
-    this->panel_.draw_pixel_raw(p.x, p.y, this->panel_.overlay_word(p.r, p.g, p.b));
+  // (the fresh color wins). Run-batched: consecutive same-row pixels go out
+  // in one draw_pixels_at call. The iteration order is unchanged, so
+  // duplicate cells (food under a body, water under a drop) still resolve
+  // last-write-wins exactly like the per-pixel loop did.
+  if (this->line_buf_ != nullptr) {
+    const std::vector<Pixel> &list = this->pixels_;
+    const size_t n = list.size();
+    size_t i = 0;
+    while (i < n) {
+      if (list[i].x < 0 || list[i].x >= w || list[i].y < 0 || list[i].y >= h) {
+        i++;
+        continue;
+      }
+      const int y = list[i].y;
+      const int x0 = list[i].x;
+      const size_t start = i;
+      size_t len = 1;
+      i++;
+      while (i < n && list[i].y == y && list[i].x == x0 + (int) len && list[i].x < w)
+        len++, i++;
+      for (size_t k = 0; k < len; k++)
+        this->line_buf_[k] =
+            this->panel_.overlay_word(list[start + k].r, list[start + k].g, list[start + k].b);
+      this->panel_.draw_pixels_raw(x0, y, this->line_buf_.get(), (int) len);
+    }
+  } else {
+    for (const auto &p : this->pixels_)
+      this->panel_.draw_pixel_raw(p.x, p.y, this->panel_.overlay_word(p.r, p.g, p.b));
   }
 
   std::swap(this->prev_pixels_, this->pixels_);

@@ -182,6 +182,13 @@ class Panel {
   // Direct-to-framebuffer write, bypassing LVGL (1x1 RGB565 word)
   void draw_pixel_raw(int x, int y, uint16_t color565);
 
+  // Direct-to-framebuffer write of `count` consecutive RGB565 words of one
+  // row starting at x — one driver call instead of `count` (each
+  // draw_pixels_at call carries clip-check overhead; the overlay passes are
+  // batched by runs of consecutive cells, see render_() in the facade).
+  // Clipped to the panel.
+  void draw_pixels_raw(int x, int y, const uint16_t *words, int count);
+
   // RGB565 word for an overlay pixel, scaled down in extra-dim mode
   uint16_t overlay_word(uint8_t r, uint8_t g, uint8_t b) const {
     return overlay_rgb565(this->extra_dim_, r, g, b);

@@ -60,4 +60,16 @@ void Panel::draw_pixel_raw(int x, int y, uint16_t color565) {
                                  display::COLOR_ORDER_RGB, display::COLOR_BITNESS_565, false);
 }
 
+void Panel::draw_pixels_raw(int x, int y, const uint16_t *words, int count) {
+  if (this->display_ == nullptr || count <= 0)
+    return;
+  if (x < 0 || x >= this->panel_w_ || y < 0 || y >= this->panel_h_)
+    return;
+  int max_len = this->panel_w_ - x;
+  if (count > max_len)
+    count = max_len;
+  this->display_->draw_pixels_at(x, y, count, 1, reinterpret_cast<const uint8_t *>(words),
+                                 display::COLOR_ORDER_RGB, display::COLOR_BITNESS_565, false);
+}
+
 }  // namespace esphome::weather_station

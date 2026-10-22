@@ -92,15 +92,20 @@ bool SnakeLayer::glyph_at_(uint16_t idx) const {
 }
 
 SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t food, uint16_t &next) {
-  if (this->visited_ == nullptr || this->queue_ == nullptr || this->seeds_ == nullptr)
+  if (this->visited_ == nullptr || this->queue_ == nullptr || this->queue_y_ == nullptr ||
+      this->seeds_ == nullptr)
     return Plan::None;
   const int w = this->panel_w_;
   const int h = this->panel_h_;
   const int total = w * h;
   uint8_t *visited = this->visited_.get();
   uint16_t *queue = this->queue_.get();
+  uint8_t *queue_y = this->queue_y_.get();
   uint16_t *seeds = this->seeds_.get();
   const size_t qmask = SNAKE_QUEUE_CAP - 1;
+  // Terrain check hoisted out of the flood: glyph_at_() re-reads panel_/bg
+  // validity per cell, here they are loop-invariant
+  const bool bg_ok = this->panel_ != nullptr && this->panel_->bg_valid();
 
   static const int8_t DX[4] = {1, -1, 0, 0};
   static const int8_t DY[4] = {0, 0, 1, -1};
@@ -154,6 +159,15 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
   // and the whole tier loop stop immediately: the recorded costs are final
   // and the remaining frontier would serve tiers that are never reached.
   std::memset(visited, 0, ((size_t) total + 7) / 8);
+  // Pre-mark every snake body cell (all units — live snakes and corpses) as
+  // visited: they are walls in this flood anyway, so the inner loop drops
+  // the any_body_at_ test and the visited bit test skips them. The food and
+  // the candidates are never body cells (spawn rules + candidate filtering),
+  // so nothing reachable is lost.
+  for (const SnakeUnit &u : this->units_) {
+    for (uint16_t pos : u.body_)
+      set_bit(visited, (int) pos, true);
+  }
   size_t seeds_n = 0;
   seeds[seeds_n++] = food;
   set_bit(visited, (int) food, true);
@@ -170,7 +184,9 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
         break;
       }
       ranked_all = record(seeds[i], tier_base) && unranked == 0;
+      const int sy = seeds[i] / w;  // once per seed, not per flood cell
       queue[qt & qmask] = seeds[i];
+      queue_y[qt & qmask] = (uint8_t) sy;
       qt++;
     }
     seeds_n = 0;  // reused to collect the next tier's glyph seeds
@@ -181,10 +197,12 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
         level++;
         level_end = qt;
       }
+      // Division-free decode: y rides along in the parallel queue array,
+      // x falls out with one multiply (Xtensa divides are software)
       uint16_t cur = queue[qh & qmask];
+      int cy = queue_y[qh & qmask];
       qh++;
-      int cx = cur % w;
-      int cy = cur / w;
+      int cx = cur - cy * w;
       for (int i = 0; i < 4; i++) {
         int nx = cx + DX[i];
         int ny = cy + DY[i];
@@ -192,11 +210,10 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
           continue;  // panel border is not generated
         uint16_t nb = (uint16_t) (ny * w + nx);
         if (test_bit(visited, (int) nb))
-          continue;  // visited (flooded in this or an earlier tier)
-        if (this->any_body_at_(nb))
-          continue;  // every snake body — own, others', corpses — is a wall
+          continue;  // visited (flooded in this or an earlier tier — includes
+                     // the pre-marked snake bodies)
         set_bit(visited, (int) nb, true);
-        if (nb == food || !this->glyph_at_(nb)) {
+        if (nb == food || !bg_ok || this->panel_->bg_word(nb) == 0) {
           // Free cell: the flood continues through it
           ranked_all = record(nb, tier_base + level + 1) && unranked == 0;
           if (ranked_all)
@@ -206,6 +223,7 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
             break;
           }
           queue[qt & qmask] = nb;
+          queue_y[qt & qmask] = (uint8_t) ny;
           qt++;
         } else {
           // Glyph: the next tier's first gnaw step. Its own walk level is
@@ -266,12 +284,14 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
 }
 
 bool SnakeLayer::step_safe_(SnakeUnit &s, uint16_t next) const {
-  if (this->visited_ == nullptr || this->queue_ == nullptr || s.body_.empty())
+  if (this->visited_ == nullptr || this->queue_ == nullptr || this->queue_y_ == nullptr ||
+      s.body_.empty())
     return false;
   const int w = this->panel_w_;
   const int total = w * this->panel_h_;
   uint8_t *visited = this->visited_.get();
   uint16_t *queue = this->queue_.get();
+  uint8_t *queue_y = this->queue_y_.get();
   const size_t qmask = SNAKE_QUEUE_CAP - 1;
 
   static const int8_t DX[4] = {1, -1, 0, 0};
@@ -320,19 +340,31 @@ bool SnakeLayer::step_safe_(SnakeUnit &s, uint16_t next) const {
   if (!found_target)
     return false;  // the tail is entombed by its own body either way
 
-  // Flood from the new head position over the post-move passable cells
+  // Flood from the new head position over the post-move passable cells.
+  // Pre-mark the bodies as visited (the tail too when it stays this step —
+  // blocked() would reject it anyway); when it vacates, it stays unmarked
+  // and traversable, exactly matching blocked().
   std::memset(visited, 0, ((size_t) total + 7) / 8);
-  size_t qh = 0, qt = 0;
+  for (const SnakeUnit &u : this->units_) {
+    for (uint16_t pos : u.body_) {
+      if (tail_pops && pos == tail)
+        continue;  // the vacated tail cell is free this step
+      set_bit(visited, (int) pos, true);
+    }
+  }
+  const int sy0 = next / w;
   set_bit(visited, (int) next, true);
-  queue[qt & qmask] = next;
-  qt++;
+  queue[0 & qmask] = next;
+  queue_y[0 & qmask] = (uint8_t) sy0;
+  size_t qh = 0, qt = 1;
   while (qh != qt) {
+    // Division-free decode (parallel y array), same as plan_step_
     uint16_t cur = queue[qh & qmask];
+    int cy = queue_y[qh & qmask];
     qh++;
+    int cx = cur - cy * w;
     if (cur == target)
       return true;  // the tail region stays reachable
-    int cx = cur % w;
-    int cy = cur / w;
     for (int i = 0; i < 4; i++) {
       int nx = cx + DX[i];
       int ny = cy + DY[i];
@@ -347,6 +379,7 @@ bool SnakeLayer::step_safe_(SnakeUnit &s, uint16_t next) const {
       if (qt - qh >= SNAKE_QUEUE_CAP)
         return false;  // ring full — treat as unsafe (safety net)
       queue[qt & qmask] = nb;
+      queue_y[qt & qmask] = (uint8_t) ny;
       qt++;
     }
   }
@@ -354,13 +387,15 @@ bool SnakeLayer::step_safe_(SnakeUnit &s, uint16_t next) const {
 }
 
 bool SnakeLayer::unwind_step_(SnakeUnit &s, uint16_t head, uint16_t &next) const {
-  if (this->visited_ == nullptr || this->queue_ == nullptr)
+  if (this->visited_ == nullptr || this->queue_ == nullptr || this->queue_y_ == nullptr)
     return false;
   const int w = this->panel_w_;
   const int total = w * this->panel_h_;
   uint8_t *visited = this->visited_.get();
   uint16_t *queue = this->queue_.get();
+  uint8_t *queue_y = this->queue_y_.get();
   const size_t qmask = SNAKE_QUEUE_CAP - 1;
+  const bool bg_ok = this->panel_ != nullptr && this->panel_->bg_valid();
 
   static const int8_t DX[4] = {1, -1, 0, 0};
   static const int8_t DY[4] = {0, 0, 1, -1};
@@ -405,24 +440,26 @@ bool SnakeLayer::unwind_step_(SnakeUnit &s, uint16_t head, uint16_t &next) const
     const bool tail_pops =
         (cand[c] != (uint16_t) this->food_) && s.growth_pending_ == 0;
     auto blocked = [&](uint16_t n) {
-      if (n == cand[c] || this->glyph_at_(n))
+      if (n == cand[c] || (bg_ok && this->panel_->bg_word(n) != 0))
         return true;  // the candidate itself and the terrain are walls
       if (!this->any_body_at_(n))
         return false;
       return !(tail_pops && n == tail);
     };
     std::memset(visited, 0, ((size_t) total + 7) / 8);
-    size_t qh = 0, qt = 0;
+    const int sy0 = cand[c] / w;
     set_bit(visited, (int) cand[c], true);
-    queue[qt & qmask] = cand[c];
-    qt++;
+    queue[0 & qmask] = cand[c];
+    queue_y[0 & qmask] = (uint8_t) sy0;
+    size_t qh = 0, qt = 1;
     uint32_t area = 0;
     while (qh != qt) {
+      // Division-free decode (parallel y array), same as plan_step_
       uint16_t cur = queue[qh & qmask];
+      int cy = queue_y[qh & qmask];
       qh++;
       area++;
-      int cx = cur % w;
-      int cy = cur / w;
+      int cx = cur - cy * w;
       for (int i = 0; i < 4; i++) {
         int nx = cx + DX[i];
         int ny = cy + DY[i];
@@ -437,6 +474,7 @@ bool SnakeLayer::unwind_step_(SnakeUnit &s, uint16_t head, uint16_t &next) const
         if (qt - qh >= SNAKE_QUEUE_CAP)
           break;  // ring full — the count is truncated (still comparable)
         queue[qt & qmask] = nb;
+        queue_y[qt & qmask] = (uint8_t) ny;
         qt++;
       }
     }

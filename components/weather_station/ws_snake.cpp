@@ -24,9 +24,20 @@ static const float SNAKE_DEAD_V = 0.25f;
 static const uint32_t SNAKE_ROUND_HOLD_MS = 15000;
 
 // Single-mode catch-up cap: steps due per render tick (speeds above 50 px/s
-// need several steps per 20ms tick). The serpentarium ignores it — one step
-// per snake per tick (see step_unit_).
+// need several steps per 20ms tick). The serpentarium has its own cap —
+// SNAKE_SERP_STEP_CATCHUP_MAX below.
 static constexpr int SNAKE_STEP_CATCHUP_MAX = 8;
+
+// Serpentarium catch-up cap: steps due per render tick per snake. Two (not
+// one) lets the debt-based pacing in step_unit_ spend the second step only
+// when a tick runs long, so real-time speed holds at moderate FPS drops — a
+// hard 1 step/snake/tick bound made every FPS drop scale the whole game down
+// smoothly (one cell per tick regardless of elapsed time). The worst case
+// stays at 2n AI steps per tick (20 at 10 snakes) — half the
+// 40-steps-per-tick equilibrium that cratered the render loop to ~5 fps
+// (2026-10). The cap ignores the accrued debt, so slow ticks cannot rebuild
+// the catch-up burst feedback loop.
+static constexpr int SNAKE_SERP_STEP_CATCHUP_MAX = 2;
 
 // Ram (gnaw strain): before stepping onto a glyph the snake stands still for
 // this long, then the pixel is destroyed and the stored step commits. Fixed
@@ -112,8 +123,9 @@ void SnakeLayer::setup(int w, int h, Panel *panel, StatusSink *sink, Destruction
   this->panel_h_ = h;
   // AI scratch: 1-bit layer-wide occupancy bitmap (all snakes — this is what
   // the AI treats as walls), 1-bit per-search visited map, the BFS ring
-  // queue and the tier-planner glyph seed list (~9 KB at 128x64). The
-  // per-unit occupancy bitmaps (1 KB each) are allocated lazily in
+  // queue + parallel per-entry y array (division-free cell decode, see
+  // ws_snake_ai.cpp) and the tier-planner glyph seed list (~11 KB at 128x64).
+  // The per-unit occupancy bitmaps (1 KB each) are allocated lazily in
   // build_units_(). Only when the packed cell position fits uint16_t and
   // never collides with the SNAKE_NO_FOOD sentinel (y * panel_w + x < 0xFFFF)
   const size_t total_cells = (size_t) w * (size_t) h;
@@ -121,6 +133,7 @@ void SnakeLayer::setup(int w, int h, Panel *panel, StatusSink *sink, Destruction
     this->occ_any_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
     this->visited_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
     this->queue_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big(SNAKE_QUEUE_CAP * sizeof(uint16_t)));
+    this->queue_y_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big(SNAKE_QUEUE_CAP));
     this->seeds_ = std::unique_ptr<uint16_t[]>((uint16_t *) alloc_big(SNAKE_SEEDS_CAP * sizeof(uint16_t)));
     std::memset(this->occ_any_.get(), 0, (total_cells + 7) / 8);
   }
@@ -258,15 +271,16 @@ void SnakeLayer::update_serpentarium_(std::vector<Pixel> &pixels) {
     return;
   }
 
-  // One step budget per unit per tick; the processing order rotates every
-  // render tick so no snake systematically wins food races
+  // Step budget of SNAKE_SERP_STEP_CATCHUP_MAX per unit per tick (debt-based
+  // catch-up, see step_unit_); the processing order rotates every render
+  // tick so no snake systematically wins food races
   const size_t n = this->units_.size();
   const size_t start = this->rotate_++ % n;
   for (size_t k = 0; k < n; k++) {
     SnakeUnit &s = this->units_[(start + k) % n];
     if (!s.alive_ || s.body_.empty())
       continue;  // corpse or inert (scratch allocation failed)
-    this->step_unit_(s, 1);  // one step per snake per tick — see step_unit_
+    this->step_unit_(s, SNAKE_SERP_STEP_CATCHUP_MAX);
     if (this->alive_count_() <= 1) {
       this->end_round_();
       break;
@@ -294,9 +308,11 @@ void SnakeLayer::step_unit_(SnakeUnit &s, int max_due) {
   // catch-up burst. The cap is also the render-loop's survival bound: when
   // ticks run slow, the accrued debt would otherwise pin every snake at the
   // cap and keep the tick slow forever (5 snakes × 8 burst steps cratered
-  // the device to ~5 fps). The serpentarium passes 1: the AI work per tick
-  // is hard-bounded at one step per snake and the game slows down gracefully
-  // instead (effective speed saturates at the tick rate, ~50 px/s). A ram
+  // the device to ~5 fps). The serpentarium passes 2: the AI work per tick
+  // is bounded at two steps per snake (20 at 10 snakes — half the cratering
+  // 40) while the debt-based catch-up still holds real-time speed at
+  // moderate FPS drops; at severe drops the game slows down gracefully
+  // instead (effective speed saturates at 2× the tick rate). A ram
   // strain started mid-series stops the rest of the series.
   uint32_t now = millis();
   uint32_t interval = this->interval_ms_;

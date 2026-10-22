@@ -155,6 +155,12 @@ class WeatherStation : public Component, public StatusSink {
 
   std::vector<Pixel> pixels_{};
   std::vector<Pixel> prev_pixels_{};
+  // Erase-pass scratch: pixels of prev_pixels_ that truly vanished this tick,
+  // collected for run-batched restore (one draw_pixels_at per run of
+  // consecutive same-row cells instead of one call per pixel)
+  std::vector<Pixel> erase_scratch_{};
+  // Run-batch line buffer (panel-width RGB565 words), allocated in setup()
+  std::unique_ptr<uint16_t[]> line_buf_{};
   // Draw-before-erase scratch: packed 1 bit per panel cell (~1 KB) marking
   // which cells hold an overlay pixel in the CURRENT frame, so a pixel
   // present in both frames is overwritten in place instead of being erased

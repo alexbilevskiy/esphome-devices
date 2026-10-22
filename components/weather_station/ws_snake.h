@@ -166,11 +166,14 @@ class SnakeLayer {
   // render tick) plus the gnaw-strain completion — the old inline update()
   // block, threaded per unit. May die (elimination in the serpentarium).
   // Single mode passes 8 (speeds above 50 px/s need several steps per 20ms
-  // tick); the serpentarium passes 1 — five snakes each burning an 8-step
+  // tick); the serpentarium passes 2 — five snakes each burning an 8-step
   // catch-up burst per tick cratered the render loop (40 AI steps/tick
-  // equilibrium ≈ 5 fps): one step per snake per tick bounds the AI work and
-  // lets the game slow down gracefully instead, so speeds above 50 px/s
-  // saturate at the tick rate.
+  // equilibrium ≈ 5 fps), but a hard 1 step/snake/tick bound made every FPS
+  // drop scale the whole game down smoothly (one cell per tick regardless of
+  // elapsed time). Cap 2 holds real-time speed down to ~25 FPS while the
+  // worst case stays at 2n AI steps/tick (half the cratering 40), and since
+  // the cap ignores the accrued debt, slow ticks cannot rebuild the burst
+  // feedback loop.
   void step_unit_(SnakeUnit &s, int max_due);
   // Strain completion: re-validate the stored step — the 1s strain is a
   // vulnerable window, another serpentarium snake may have occupied the
@@ -284,9 +287,12 @@ class SnakeLayer {
   char death_reason_[12]{"none"};
   // AI scratch: 1-bit layer-wide body occupancy bitmap (OR of all units),
   // 1-bit per-search visited map, the BFS ring queue and the tier-planner
-  // glyph seed list (~9 KB at 128x64 total). Allocated once in setup() and
-  // reused in place — no per-step allocations; searches run sequentially (a
-  // unit's steps are processed one at a time), so the scratch is shared.
+  // glyph seed list (~11 KB at 128x64 total). The queue carries a parallel
+  // per-entry y array so the flood loops decode cells without divisions
+  // (x = idx - y*w, one multiply — Xtensa has no hardware divider, and the
+  // floods are the AI's hot path). Allocated once in setup() and reused in
+  // place — no per-step allocations; searches run sequentially (a unit's
+  // steps are processed one at a time), so the scratch is shared.
   // No distance map anywhere: the searches record the first-discovery level
   // of the few cells they actually rank (the head neighbors), see
   // ws_snake_ai.cpp. Seed/queue overflow fails a search into the safe
@@ -294,6 +300,7 @@ class SnakeLayer {
   std::unique_ptr<uint8_t[]> occ_any_{};
   std::unique_ptr<uint8_t[]> visited_{};  // cleared at the start of each search
   std::unique_ptr<uint16_t[]> queue_{};
+  std::unique_ptr<uint8_t[]> queue_y_{};  // parallel y per queue entry
   std::unique_ptr<uint16_t[]> seeds_{};   // tier planner: glyph seeds per tier
    // Snake Color = "gray" = monochrome body gradient (SNAKE_GRAY_V at the
    // neck, falling to 60% toward the tail, head stays white); anything
