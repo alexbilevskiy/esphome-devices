@@ -65,7 +65,10 @@ static constexpr size_t SNAKE_MAX_UNITS = 10;
 // at its completion the target cell is re-checked, and if another snake
 // occupied it meanwhile (or the stored step would now seal the head) the
 // gnawing snake dies instead of committing. A dead snake's body stays dark
-// red and remains a WALL until the round ends. One snake left = round over:
+// red and remains a WALL until it despawns after SNAKE_CORPSE_MS (15 s) —
+// without the expiry a corpse sealing the food in a pocket deadlocks the
+// round (the planner treats corpses as absolute walls, the survivors unwind
+// forever). One snake left = round over:
 // 15s freeze, "snake N wins" on the status slot (or "serpentarium: draw"
 // when the last snake dies too — e.g. corpse-sealed), then a full respawn
 // of all N. Serpentarium snakes get distinct base hues spread across the
@@ -155,6 +158,11 @@ class SnakeLayer {
     uint16_t gnaw_target_{0};
     uint32_t gnaw_start_ms_{0};
     bool alive_{true};  // serpentarium: false = corpse (body stays a wall)
+    // Serpentarium corpse expiry: the dead body remains a wall until this
+    // millis() timestamp, then despawns (cells freed, occupancy cleared —
+    // a corpse sealing the food can no longer deadlock the round).
+    // 0 = no pending expiry (fresh unit or already despawned).
+    uint32_t corpse_until_ms_{0};
   };
 
   // One step: the AI picks the next cell; a free cell is stepped onto
@@ -196,6 +204,10 @@ class SnakeLayer {
   // SNAKE_ROUND_HOLD_MS, publish the winner (or a draw) on the status slot,
   // then reset_round_ respawns everything.
   void end_round_();
+  // Serpentarium corpse expiry: free the dead body's cells (occupancy bits
+  // in occ_any_/occ_, body list) — the next erase pass restores the panel,
+  // the AI sees the cells as free again. The unit stays !alive_ (inert).
+  void despawn_corpse_(SnakeUnit &s);
   // (Re)build the unit vector for the current mode (single: 1 unit,
   // serpentarium: snake_count_) and allocate the per-unit occ bitmaps.
   void build_units_(size_t n);

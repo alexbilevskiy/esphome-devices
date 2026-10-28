@@ -23,6 +23,15 @@ static const float SNAKE_DEAD_V = 0.25f;
 // death hold.
 static const uint32_t SNAKE_ROUND_HOLD_MS = 15000;
 
+// Serpentarium corpse lifetime: a dead snake's body stays dark red and
+// remains a wall for this long, then despawns (its cells are freed, the
+// erase pass restores the background). Without the expiry a corpse curling
+// around the food sealed the pocket permanently — the planner treats corpses
+// as absolute walls (gnawable terrain only), so the survivors unwound
+// forever and the round never ended (observed on hardware, 2026-10). Same
+// duration as the single death hold / round freeze for uniformity.
+static const uint32_t SNAKE_CORPSE_MS = 15000;
+
 // Single-mode catch-up cap: steps due per render tick (speeds above 50 px/s
 // need several steps per 20ms tick). The serpentarium has its own cap —
 // SNAKE_SERP_STEP_CATCHUP_MAX below.
@@ -271,6 +280,19 @@ void SnakeLayer::update_serpentarium_(std::vector<Pixel> &pixels) {
     return;
   }
 
+  // Corpse expiry sweep: dead bodies stay walls for SNAKE_CORPSE_MS, then
+  // free their cells — a corpse curling around the food pocket can no longer
+  // deadlock the round (the planner treats corpses as absolute walls, so a
+  // permanent corpse seal meant the survivors unwound forever)
+  const uint32_t now_ms = millis();
+  for (SnakeUnit &s : this->units_) {
+    if (!s.alive_ && !s.body_.empty() && s.corpse_until_ms_ != 0 &&
+        (int32_t) (now_ms - s.corpse_until_ms_) >= 0) {
+      ESP_LOGI(TAG, "serpentarium: snake %d corpse despawned", this->unit_index_(&s) + 1);
+      this->despawn_corpse_(s);
+    }
+  }
+
   // Step budget of SNAKE_SERP_STEP_CATCHUP_MAX per unit per tick (debt-based
   // catch-up, see step_unit_); the processing order rotates every render
   // tick so no snake systematically wins food races
@@ -447,10 +469,12 @@ void SnakeLayer::die_(SnakeUnit &s, const char *reason) {
   s.growth_pending_ = 0;
   s.gnaw_until_ms_ = 0;  // a corpse must not keep straining
   if (this->serpentarium_) {
-    // Instant elimination: the body stays dark red and remains a wall (its
-    // occupancy bits stay set in occ_any_) until the round ends. No hold,
-    // no overlay text — the battle continues without this snake.
+    // Instant elimination: the body stays dark red and remains a wall
+    // (occupancy bits stay set in occ_any_) until it despawns after
+    // SNAKE_CORPSE_MS or the round ends. No hold, no overlay text — the
+    // battle continues without this snake.
     s.alive_ = false;
+    s.corpse_until_ms_ = millis() + SNAKE_CORPSE_MS;
     ESP_LOGI(TAG, "serpentarium: snake %d died (%s), score=%d, alive=%d",
              this->unit_index_(&s) + 1, reason, s.score_, this->alive_count_());
     return;
@@ -485,6 +509,16 @@ void SnakeLayer::end_round_() {
       this->sink_->set_status_message("serpentarium: draw");
   }
   ESP_LOGI(TAG, "serpentarium round over: winner=%d", winner + 1);
+}
+
+void SnakeLayer::despawn_corpse_(SnakeUnit &s) {
+  for (uint16_t pos : s.body_) {
+    int idx = (int) pos;
+    set_bit(s.occ_.get(), idx, false);
+    set_bit(this->occ_any_.get(), idx, false);
+  }
+  s.body_.clear();
+  s.corpse_until_ms_ = 0;
 }
 
 int SnakeLayer::alive_count_() const {
@@ -541,6 +575,7 @@ void SnakeLayer::reset_round_() {
     s.gnaw_until_ms_ = 0;
     s.gnaw_start_ms_ = 0;
     s.dead_until_ms_ = 0;
+    s.corpse_until_ms_ = 0;
     s.alive_ = true;
     s.body_.clear();
     if (s.occ_ == nullptr)
