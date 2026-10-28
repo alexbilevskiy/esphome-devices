@@ -90,7 +90,10 @@ class SimSnake : public SnakeLayer {
     s.dead_until_ms_ = 0;
     s.gnaw_until_ms_ = 0;
     s.alive_ = true;
-    this->food_ = food;
+    // Single mode: one food (or none when the env carries none)
+    this->foods_.clear();
+    if (food != NO_FOOD)
+      this->foods_.push_back(food);
     std::snprintf(this->death_reason_, sizeof(this->death_reason_), "%s", "none");
     s.last_step_ms_ = esphome::millis();
   }
@@ -102,7 +105,7 @@ class SimSnake : public SnakeLayer {
     return this->units_[0].body_;
   }
   uint16_t food() const {
-    return this->food_;
+    return this->foods_.empty() ? NO_FOOD : this->foods_[0];
   }
   int score() const {
     return this->units_[0].score_;

@@ -10,10 +10,6 @@ namespace esphome::weather_station {
 
 class DestructionTracker;
 
-// Snake food sentinel: no spawnable cell for food on the whole panel (spawn
-// failed) — the snake dies on the next step and respawns
-static constexpr uint16_t SNAKE_NO_FOOD = 0xFFFF;
-
 // Snake BFS ring queue capacity (power of two — indexed with & mask). The
 // queue holds the live wave layers of every AI search: the tier planner's
 // per-tier floods (a tier starts by enqueuing its glyph seeds — up to several
@@ -55,23 +51,26 @@ static constexpr size_t SNAKE_MAX_UNITS = 10;
 // 1000 / speed).
 //
 // Serpentarium (Screensaver Mode = "serpentarium"): the same layer runs N
-// snakes (Serpentarium Snakes, 2-10, default 5) sharing ONE food — a battle
-// royale. Every snake runs the same terrain-aware AI with all OTHER snakes'
-// bodies (and corpses) as impassable walls; the processing order rotates
-// each render tick so no snake systematically wins food races. A snake is
-// eliminated (no respawn until the round ends) when it has no legal step
-// left — sealed by the border, its own body, or another snake/corpse (death
-// reason "snake" for the latter). The 1s gnaw strain is a vulnerable window:
-// at its completion the target cell is re-checked, and if another snake
-// occupied it meanwhile (or the stored step would now seal the head) the
-// gnawing snake dies instead of committing. A dead snake's body stays dark
-// red and remains a WALL until it despawns after SNAKE_CORPSE_MS (15 s) —
-// without the expiry a corpse sealing the food in a pocket deadlocks the
-// round (the planner treats corpses as absolute walls, the survivors unwind
-// forever). One snake left = round over:
-// 15s freeze, "snake N wins" on the status slot (or "serpentarium: draw"
-// when the last snake dies too — e.g. corpse-sealed), then a full respawn
-// of all N. Serpentarium snakes get distinct base hues spread across the
+// snakes (Serpentarium Snakes, 2-10, default 5) sharing Serpentarium Food
+// items (1-5, default 2) — an ENDLESS battle royale: there are no rounds and
+// no winners. Every snake runs the same terrain-aware AI with all OTHER
+// snakes' bodies (and corpses) as impassable walls; the processing order
+// rotates each render tick so no snake systematically wins food races, and
+// each snake heads for the food nearest to it — nearest by pure step
+// distance, any price (a glyph cell costs one step in the target search),
+// while the path to that chosen target stays minimal-breach (a free path to
+// it always beats a gnawing one). A snake that has no legal step left — sealed by the border,
+// its own body, or another snake/corpse (death reason "snake" for the
+// latter) — dies: its body stays dark red and remains a WALL until it
+// despawns after SNAKE_CORPSE_MS (15 s); without the expiry a corpse sealing
+// a food pocket deadlocked the game (the planner treats corpses as absolute
+// walls, the survivors unwound forever). The corpse expiry sweep respawns a
+// fresh snake in the same slot, so the population dips for the corpse
+// window and recovers — an all-snakes-dead board refills within 15 s. The
+// 1s gnaw strain is a vulnerable window: at its completion the target cell
+// is re-checked, and if another snake occupied it meanwhile (or the stored
+// step would now seal the head) the gnawing snake dies instead of
+// committing. Serpentarium snakes get distinct base hues spread across the
 // color wheel; the head is the snake's own bright color instead of white.
 //
 // Implementation is split across two TUs of this one class:
@@ -101,18 +100,24 @@ class SnakeLayer {
   void set_active(bool v) { this->set_mode(v, false); }
 
   // Serpentarium snake count (2-10, clamped). Stored; a change while the
-  // serpentarium is active rebuilds the units and restarts the round on the
-  // next render tick. Ignored in single mode (expected unit count is 1).
+  // serpentarium is active rebuilds the units (full respawn) on the next
+  // render tick. Ignored in single mode (expected unit count is 1).
   void set_count(int v);
+
+  // Serpentarium food item count (1-5, clamped). Stored; the food list is
+  // topped up to this target once per render tick (eating one item spawns a
+  // replacement). Lowering the target lets the excess be eaten away without
+  // replacement. Ignored in single mode (target is always 1).
+  void set_food_count(int v);
 
   void set_speed(float px_per_s);
   // Snake Color select: "rainbow" (hue-drifting gradient, default), "gray"
   // (monochrome gradient, SNAKE_GRAY_V at the neck falling to 60% toward the
   // tail; the head stays white in both modes), "sim" (flat magenta
   // classification colors for the host simulator) or "random" (a solid vivid
-  // hue per snake from the pool SNAKE_RANDOM_HUES, shuffled every round —
-  // single mode re-rolls on every respawn; only the brightness falls along
-  // the body)
+  // hue per snake from the pool SNAKE_RANDOM_HUES, shuffled on every
+  // (re)spawn — single mode re-rolls on every respawn; only the brightness
+  // falls along the body)
   void set_color(const std::string &v);
   // How many segments one food adds to the body (1-20, default 1). The
   // growth is applied over the following steps: each step after the eat the
@@ -120,7 +125,7 @@ class SnakeLayer {
   void set_growth(int v);
 
   // One render tick: step pacing, AI steps, death hold, and pushing the
-  // current state (food + bodies) into `pixels`
+  // current state (foods + bodies) into `pixels`
   void update(std::vector<Pixel> &pixels);
 
   bool active() const { return this->active_; }
@@ -160,7 +165,8 @@ class SnakeLayer {
     bool alive_{true};  // serpentarium: false = corpse (body stays a wall)
     // Serpentarium corpse expiry: the dead body remains a wall until this
     // millis() timestamp, then despawns (cells freed, occupancy cleared —
-    // a corpse sealing the food can no longer deadlock the round).
+    // a corpse sealing a food can no longer deadlock the game) and the
+    // sweep respawns a fresh snake in the same slot.
     // 0 = no pending expiry (fresh unit or already despawned).
     uint32_t corpse_until_ms_{0};
   };
@@ -197,27 +203,35 @@ class SnakeLayer {
   // Death: single mode — freeze the body in place (drawn dark red, no
   // stepping) for SNAKE_DEATH_HOLD_MS with the score overlay, respawn when
   // the hold expires. Serpentarium — instant elimination: alive_ = false,
-  // the body stays dark red and remains a wall until the round ends. Both
-  // update best_/deaths_ and the HA death-reason sensor.
+  // the body stays dark red and remains a wall until it despawns (the sweep
+  // respawns a fresh snake in the slot). Both update best_/deaths_ and the
+  // HA death-reason sensor.
   void die_(SnakeUnit &s, const char *reason);
-  // Serpentarium round end (alive count <= 1): freeze stepping for
-  // SNAKE_ROUND_HOLD_MS, publish the winner (or a draw) on the status slot,
-  // then reset_round_ respawns everything.
-  void end_round_();
   // Serpentarium corpse expiry: free the dead body's cells (occupancy bits
   // in occ_any_/occ_, body list) — the next erase pass restores the panel,
-  // the AI sees the cells as free again. The unit stays !alive_ (inert).
+  // the AI sees the cells as free again. The sweep respawns a fresh snake
+  // in the same slot right after (endless mode, no rounds).
   void despawn_corpse_(SnakeUnit &s);
+  // Fresh snake state in an existing slot (score/growth/gnaw/corpse timers
+  // zeroed, alive_, hue per mode, head spawned on a black cell avoiding all
+  // bodies, fresh step pacing). Used by reset_round_ for every unit and by
+  // the corpse-expiry sweep for the respawn.
+  void respawn_unit_(SnakeUnit &s);
   // (Re)build the unit vector for the current mode (single: 1 unit,
   // serpentarium: snake_count_) and allocate the per-unit occ bitmaps.
   void build_units_(size_t n);
-  // Full respawn: clear every unit (score/growth/gnaw/alive), reseed the
-  // base hues (single: 120 deg; serpentarium: spread across the wheel),
-  // spawn the heads on black cells avoiding all bodies, respawn the food.
+  // Full respawn: clear every unit via respawn_unit_ (which reseeds the
+  // base hues and spawns the heads on black cells avoiding all bodies) and
+  // top the food list up to the target count.
   void reset_round_();
-  void spawn_food_();
-  // Serpentarium per-tick flow: round-over hold, rotated-order stepping,
-  // round-end detection. Single-mode flow lives in update_single_.
+  // Place food items on free black cells until the list holds the target
+  // count (serpentarium target = food_count_, single mode = 1). Never on a
+  // body (incl. corpses), a glyph, or another food; the 1000-try loops give
+  // up gracefully on a board full of bodies (empty list = degenerate, the
+  // snakes die on their next steps and the endless mode self-heals).
+  void top_up_foods_();
+  // Serpentarium per-tick flow: corpse-expiry sweep + respawn, rotated-order
+  // stepping, food top-up. Single-mode flow lives in update_single_.
   void update_serpentarium_(std::vector<Pixel> &pixels);
   // Single-snake per-tick flow (byte-for-byte the pre-serpentarium update()).
   void update_single_(std::vector<Pixel> &pixels);
@@ -228,17 +242,28 @@ class SnakeLayer {
   // Index of a unit in units_ (for logs) — the reference must point into the
   // units_ vector
   int unit_index_(const SnakeUnit *s) const { return (int) (s - this->units_.data()); }
-  // Step decision for one snake step (ws_snake_ai.cpp). Plan::Step: `next`
-  // holds a safe step toward the food — the tier planner ranks the head
-  // neighbors by the lexicographic (gnawed cells, steps) path cost (walk
-  // around glyphs, gnaw the minimal breach when the terrain blocks the way)
-  // and the tail-safety gate rejects moves that would seal the head. The
-  // planner may always propose gnaw steps along a minimal-breach path to the
-  // food. Plan::Unwind: no path to the food at all (the snake coiled itself
-  // in, no terrain way through) — `next` holds a ring-unwinding move.
-  // Plan::None: no legal move at all — the caller dies.
+  // Step decision for one snake step (ws_snake_ai.cpp), two phases.
+  // Phase 1 — the target: nearest_food_ picks the food NEAREST to the head,
+  // any price (plain BFS where a glyph cell costs one step — the gnaw cost
+  // does not influence which food is chosen; a food behind a minimal breach
+  // beats a farther free-reachable one). Fallback on failure (degenerate
+  // overflow / nothing reachable): all foods are seeded (multi-source).
+  // Phase 2 — the path: Plan::Step holds a safe step toward that chosen
+  // food, ranked by the lexicographic (gnawed cells, steps) path cost — the
+  // minimal-breach walk (a free path to the chosen food always beats a
+  // gnawing one; the planner may propose gnaw steps along a minimal-breach
+  // path when the terrain blocks the way). The tail-safety gate rejects
+  // moves that would seal the head. Plan::Unwind: no path to the food at
+  // all (the snake coiled itself in, no terrain way through) — `next` holds
+  // a ring-unwinding move. Plan::None: no legal move at all — the caller
+  // dies.
   enum class Plan { Step, Unwind, None };
-  Plan plan_step_(SnakeUnit &s, uint16_t head, uint16_t food, uint16_t &next);
+  Plan plan_step_(SnakeUnit &s, uint16_t head, uint16_t &next);
+  // Phase-1 target choice: the nearest food by pure step distance (glyphs
+  // are passable at one step — see plan_step_). False = no food reachable or
+  // the search ring overflowed (the caller falls back to multi-source
+  // seeding). Clobbers visited_.
+  bool nearest_food_(uint16_t head, uint16_t &target);
   // True when the background snapshot carries a glyph (terrain) word at the
   // cell: a gnawable wall for the AI, never a food/head spawn position.
   // Destroyed pixels (holes) and pre-snapshot panels read as free.
@@ -270,6 +295,14 @@ class SnakeLayer {
   bool any_body_at_(uint16_t idx) const {
     return this->occ_any_ != nullptr && test_bit(this->occ_any_.get(), (int) idx);
   }
+  // True when idx is one of the active food cells (linear scan, ≤ 5 items)
+  bool is_food_(uint16_t idx) const {
+    for (uint16_t f : this->foods_) {
+      if (f == idx)
+        return true;
+    }
+    return false;
+  }
 
   Panel *panel_{nullptr};
   StatusSink *sink_{nullptr};
@@ -285,16 +318,19 @@ class SnakeLayer {
   bool serpentarium_{false};
   int snake_count_{5};  // Serpentarium Snakes (2-10), stored for the next build
   std::vector<SnakeUnit> units_{};
-  uint16_t food_{SNAKE_NO_FOOD};  // one food shared by all snakes
+  // Active food cells (black, free of bodies/glyphs/other foods). The list
+  // is topped up to the target once per render tick: the serpentarium
+  // target is food_count_ (Serpentarium Food, 1-5), single mode always 1.
+  // An empty list (board full of bodies — degenerate) makes the snakes die
+  // on their next steps; the endless mode self-heals on the corpse respawns.
+  std::vector<uint16_t> foods_{};
+  int food_count_{2};             // Serpentarium Food target (1-5)
   uint16_t interval_ms_{20};      // step interval = 1000 / speed px/s
   int growth_{1};                 // segments gained per eaten food (1-20)
   int best_{0};
   int deaths_{0};
-  // Serpentarium round state: round_over_ freezes stepping for
-  // SNAKE_ROUND_HOLD_MS (winner announcement), rotate_ is the per-tick
-  // processing order offset (fairness)
-  bool round_over_{false};
-  uint32_t round_until_ms_{0};
+  // rotate_ is the per-tick processing order offset (fairness — no snake
+  // systematically wins food races)
   uint32_t rotate_{0};
   char death_reason_[12]{"none"};
   // AI scratch: 1-bit layer-wide body occupancy bitmap (OR of all units),
@@ -323,10 +359,10 @@ class SnakeLayer {
    // host-side simulator (sim/) classifies screenshots by exact word match
    bool sim_{false};
    // Snake Color = "random" = each snake takes the next slot of a vivid hue
-   // pool shuffled every round (single mode: pool[0], so every respawn
-   // re-rolls the color). Rendering: solid hue — no 60 deg fan along the
-   // body, no +7 deg/step drift; saturation stays 1, only the value falls
-   // toward the tail (the same falloff shape as gray)
+   // pool shuffled on every (re)spawn round (single mode: pool[0], so every
+   // respawn re-rolls the color). Rendering: solid hue — no 60 deg fan along
+   // the body, no +7 deg/step drift; saturation stays 1, only the value
+   // falls toward the tail (the same falloff shape as gray)
    bool random_{false};
 };
 

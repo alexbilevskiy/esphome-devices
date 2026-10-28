@@ -1084,6 +1084,19 @@ number:
         - lambda: id(ws).set_snake_count((int) x);
 
   - platform: template
+    name: "Serpentarium Food"
+    id: serpentarium_food
+    min_value: 1.0
+    max_value: 5.0
+    step: 1.0
+    initial_value: 2.0
+    restore_value: true
+    optimistic: true
+    on_value:
+      then:
+        - lambda: id(ws).set_snake_food_count((int) x);
+
+  - platform: template
     name: "Curve Lux 1"
     id: curve_lux_1
     min_value: 0.0

@@ -83,8 +83,11 @@ class WeatherStation : public Component, public StatusSink {
   void set_snake_speed(float px_per_s) { this->snake_.set_speed(px_per_s); }
   void set_snake_color(const std::string &v) { this->snake_.set_color(v); }
   void set_snake_growth(int v) { this->snake_.set_growth(v); }
+  // Serpentarium food item count (1-5): the food list is topped up to the
+  // target each render tick (ignored in single mode, target 1)
+  void set_snake_food_count(int v) { this->snake_.set_food_count(v); }
   // Serpentarium snake count (2-10): a change while the serpentarium is
-  // active restarts the round on the next render tick
+  // active rebuilds the units (full respawn) on the next render tick
   void set_snake_count(int v) { this->snake_.set_count(v); }
 
   // Screenshot HTTP server port (0 = disabled, the default). Serves the exact

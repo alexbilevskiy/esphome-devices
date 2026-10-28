@@ -68,7 +68,7 @@ namespace esphome::weather_station {
 //
 // All searches run on the shared scratch (visited_ 1-bit map + ring queue +
 // seed list), sequentially (a unit's steps are processed one at a time), with
-// no per-step allocation. Floods from the food / the bodies / the candidates
+// no per-step allocation. Floods from the foods / the bodies / the candidates
 // use the same first-discovery trick as the original plain-BFS implementation,
 // so no parent map is needed anywhere. State/rendering live in ws_snake.cpp;
 // this TU only decides where to step.
@@ -91,7 +91,70 @@ bool SnakeLayer::glyph_at_(uint16_t idx) const {
   return this->panel_ != nullptr && this->panel_->bg_valid() && this->panel_->bg_word(idx) != 0;
 }
 
-SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t food, uint16_t &next) {
+// Phase 1 of the food choice: the NEAREST food, any price. A plain BFS from
+// the head where free cells and glyphs both cost one step — the gnaw cost
+// does not influence the target choice at all (pathing to the chosen target
+// is phase 2's minimal-breach job). Bodies (own, other snakes, corpses) and
+// the panel border are walls — the same reachability as the tier flood, so
+// a food found here always has a rankable path there. Stops at the first
+// food discovery (BFS level order = step distance; ties break by the fixed
+// neighbor expansion order). Returns false when no food is reachable at all
+// or the ring overflowed (degenerate: 2000+ cells swept without a food) —
+// the caller falls back to seeding all foods (multi-source). Clobbers
+// visited_ (the caller re-initializes it for the tier flood anyway).
+bool SnakeLayer::nearest_food_(uint16_t head, uint16_t &target) {
+  if (this->visited_ == nullptr || this->queue_ == nullptr || this->queue_y_ == nullptr)
+    return false;
+  const int w = this->panel_w_;
+  const int total = w * this->panel_h_;
+  uint8_t *visited = this->visited_.get();
+  uint16_t *queue = this->queue_.get();
+  uint8_t *queue_y = this->queue_y_.get();
+  const size_t qmask = SNAKE_QUEUE_CAP - 1;
+
+  static const int8_t DX[4] = {1, -1, 0, 0};
+  static const int8_t DY[4] = {0, 0, 1, -1};
+
+  std::memset(visited, 0, ((size_t) total + 7) / 8);
+  for (const SnakeUnit &u : this->units_) {
+    for (uint16_t pos : u.body_)
+      set_bit(visited, (int) pos, true);  // bodies are walls here too
+  }
+  const int sy0 = head / w;
+  set_bit(visited, (int) head, true);
+  queue[0 & qmask] = head;
+  queue_y[0 & qmask] = (uint8_t) sy0;
+  size_t qh = 0, qt = 1;
+  while (qh != qt) {
+    // Division-free decode (parallel y array), same as plan_step_
+    uint16_t cur = queue[qh & qmask];
+    int cy = queue_y[qh & qmask];
+    qh++;
+    int cx = cur - cy * w;
+    for (int i = 0; i < 4; i++) {
+      int nx = cx + DX[i];
+      int ny = cy + DY[i];
+      if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
+        continue;
+      uint16_t nb = (uint16_t) (ny * w + nx);
+      if (test_bit(visited, (int) nb))
+        continue;
+      set_bit(visited, (int) nb, true);
+      if (this->is_food_(nb)) {
+        target = nb;
+        return true;  // first discovery = the nearest one
+      }
+      if (qt - qh >= SNAKE_QUEUE_CAP)
+        return false;  // ring full — degenerate, the caller falls back
+      queue[qt & qmask] = nb;
+      queue_y[qt & qmask] = (uint8_t) ny;
+      qt++;
+    }
+  }
+  return false;  // no food reachable at all
+}
+
+SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t &next) {
   if (this->visited_ == nullptr || this->queue_ == nullptr || this->queue_y_ == nullptr ||
       this->seeds_ == nullptr)
     return Plan::None;
@@ -158,6 +221,19 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
   // breach point) — but the moment the LAST candidate is ranked, the flood
   // and the whole tier loop stop immediately: the recorded costs are final
   // and the remaining frontier would serve tiers that are never reached.
+  // Two-phase food choice. Phase 1 (target): the NEAREST food, any price —
+  // nearest_food_ runs a plain BFS where a glyph cell costs one step, so a
+  // food behind a minimal gnaw breach wins over a farther free-reachable
+  // one. Phase 2 (pathing): the tier flood below is seeded from that ONE
+  // food and does the minimal-breach walk — a free path to the chosen food
+  // always beats a gnawing one (never straight through while a detour to it
+  // exists). Fallback when the nearest-food search fails (degenerate ring
+  // overflow or nothing reachable at all): seed ALL foods — the multi-source
+  // flood, which prefers free-reachable food globally (the pre-two-phase
+  // behavior; strictly not worse). nearest_food_ clobbers the visited map;
+  // it is re-initialized below for the tier flood.
+  uint16_t target_food = 0;
+  const bool have_target = this->nearest_food_(head, target_food);
   std::memset(visited, 0, ((size_t) total + 7) / 8);
   // Pre-mark every snake body cell (all units — live snakes and corpses) as
   // visited: they are walls in this flood anyway, so the inner loop drops
@@ -169,13 +245,23 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
       set_bit(visited, (int) pos, true);
   }
   size_t seeds_n = 0;
-  seeds[seeds_n++] = food;
-  set_bit(visited, (int) food, true);
+  if (have_target) {
+    seeds[seeds_n++] = target_food;
+    set_bit(visited, (int) target_food, true);
+  } else {
+    for (uint16_t f : this->foods_) {
+      if (seeds_n >= SNAKE_SEEDS_CAP)
+        break;  // unreachable (≤ 5 foods) — safety net, fails into the unwind
+      seeds[seeds_n++] = f;
+      set_bit(visited, (int) f, true);
+    }
+  }
   uint32_t tier_base = 0;  // tier * GNAW_COST for the tier being flooded
   bool overflow = false;
   bool ranked_all = false;
   while (unranked > 0 && !overflow) {
-    // Seed the tier flood: the food at tier 0, the glyph frontier collected
+    // Seed the tier flood: the chosen target food at tier 0 (or all foods in
+    // the fallback), the glyph frontier collected
     // by the previous tier afterwards. Seeds flood at cost tier_base.
     size_t qh = 0, qt = 0;
     for (size_t i = 0; i < seeds_n && !ranked_all; i++) {
@@ -213,8 +299,10 @@ SnakeLayer::Plan SnakeLayer::plan_step_(SnakeUnit &s, uint16_t head, uint16_t fo
           continue;  // visited (flooded in this or an earlier tier — includes
                      // the pre-marked snake bodies)
         set_bit(visited, (int) nb, true);
-        if (nb == food || !bg_ok || this->panel_->bg_word(nb) == 0) {
-          // Free cell: the flood continues through it
+        if (!bg_ok || this->panel_->bg_word(nb) == 0) {
+          // Free cell: the flood continues through it (food cells are free
+          // too — they are tier-0 seeds, pre-marked visited, never
+          // re-discovered here)
           ranked_all = record(nb, tier_base + level + 1) && unranked == 0;
           if (ranked_all)
             break;
@@ -305,7 +393,7 @@ bool SnakeLayer::step_safe_(SnakeUnit &s, uint16_t next) const {
   // and the border are not passable. Other snakes' tails are conservatively
   // assumed to stay — their moves are not predicted.
   const uint16_t tail = s.body_.back();
-  const bool eat = (next == (uint16_t) this->food_);
+  const bool eat = this->is_food_(next);
   const bool tail_pops = !eat && s.growth_pending_ == 0;
   auto blocked = [&](uint16_t n) {
     if (n == next)
@@ -438,7 +526,7 @@ bool SnakeLayer::unwind_step_(SnakeUnit &s, uint16_t head, uint16_t &next) const
   uint32_t cand_area[4] = {0, 0, 0, 0};
   for (int c = 0; c < ncand; c++) {
     const bool tail_pops =
-        (cand[c] != (uint16_t) this->food_) && s.growth_pending_ == 0;
+        !this->is_food_(cand[c]) && s.growth_pending_ == 0;
     auto blocked = [&](uint16_t n) {
       if (n == cand[c] || (bg_ok && this->panel_->bg_word(n) != 0))
         return true;  // the candidate itself and the terrain are walls

@@ -17,19 +17,13 @@ static const uint32_t SNAKE_DEATH_HOLD_MS = 15000;
 // Dark red body color while dead (hsv: hue 0, sat 1, value 0.25)
 static const float SNAKE_DEAD_V = 0.25f;
 
-// Serpentarium round-over hold: when one snake remains, everything freezes
-// for this long while the winner shows on the bottom widget, then a full
-// respawn of all snakes starts the next round. Same duration as the single
-// death hold.
-static const uint32_t SNAKE_ROUND_HOLD_MS = 15000;
-
 // Serpentarium corpse lifetime: a dead snake's body stays dark red and
-// remains a wall for this long, then despawns (its cells are freed, the
-// erase pass restores the background). Without the expiry a corpse curling
-// around the food sealed the pocket permanently — the planner treats corpses
-// as absolute walls (gnawable terrain only), so the survivors unwound
-// forever and the round never ended (observed on hardware, 2026-10). Same
-// duration as the single death hold / round freeze for uniformity.
+// remains a wall for this long, then despawns and the slot respawns a fresh
+// snake (endless mode). The expiry is also the anti-deadlock guard: a corpse
+// curling around a food pocket would seal it permanently — the planner
+// treats corpses as absolute walls (gnawable terrain only), so the survivors
+// unwound forever (observed on hardware, 2026-10). Same duration as the
+// single death hold for uniformity.
 static const uint32_t SNAKE_CORPSE_MS = 15000;
 
 // Single-mode catch-up cap: steps due per render tick (speeds above 50 px/s
@@ -136,7 +130,7 @@ void SnakeLayer::setup(int w, int h, Panel *panel, StatusSink *sink, Destruction
   // ws_snake_ai.cpp) and the tier-planner glyph seed list (~11 KB at 128x64).
   // The per-unit occupancy bitmaps (1 KB each) are allocated lazily in
   // build_units_(). Only when the packed cell position fits uint16_t and
-  // never collides with the SNAKE_NO_FOOD sentinel (y * panel_w + x < 0xFFFF)
+  // never collides with the 0xFFFF reserved value (y * panel_w + x < 0xFFFF)
   const size_t total_cells = (size_t) w * (size_t) h;
   if (total_cells < 0xFFFF) {
     this->occ_any_ = std::unique_ptr<uint8_t[]>((uint8_t *) alloc_big((total_cells + 7) / 8));
@@ -158,9 +152,7 @@ void SnakeLayer::set_mode(bool active, bool serpentarium) {
   // the next erase pass restores the last frame's snake pixels.
   // best/deaths survive the switch in RAM.
   this->units_.clear();
-  this->food_ = SNAKE_NO_FOOD;
-  this->round_over_ = false;  // cancel a running round-over freeze
-  this->round_until_ms_ = 0;
+  this->foods_.clear();
   // sink_ is wired in setup() — the restored Screensaver Mode select fires
   // on_value during its own setup (DATA priority), which runs BEFORE the
   // facade's setup (AFTER_CONNECTION). Nothing to clear then: the message
@@ -171,8 +163,8 @@ void SnakeLayer::set_mode(bool active, bool serpentarium) {
 
 void SnakeLayer::set_count(int v) {
   // Slider range is 2-10; clamp defensively. A change while the serpentarium
-  // is active rebuilds the units and restarts the round on the next render
-  // tick. Single mode ignores it until the mode is entered.
+  // is active rebuilds the units (full respawn) on the next render tick.
+  // Single mode ignores it until the mode is entered.
   if (v < 2)
     v = 2;
   if (v > (int) SNAKE_MAX_UNITS)
@@ -180,6 +172,17 @@ void SnakeLayer::set_count(int v) {
   this->snake_count_ = v;
   if (this->serpentarium_)
     this->units_.clear();
+}
+
+void SnakeLayer::set_food_count(int v) {
+  // Slider range is 1-5; clamp defensively. The food list is topped up to
+  // this target once per render tick; lowering it lets the excess be eaten
+  // away without replacement. Single mode ignores it (target is always 1).
+  if (v < 1)
+    v = 1;
+  if (v > 5)
+    v = 5;
+  this->food_count_ = v;
 }
 
 void SnakeLayer::set_speed(float px_per_s) {
@@ -267,29 +270,21 @@ void SnakeLayer::update_single_(std::vector<Pixel> &pixels) {
 }
 
 void SnakeLayer::update_serpentarium_(std::vector<Pixel> &pixels) {
-  // Round-over freeze: the winner stands still (nothing crawls on a draw)
-  // while the result shows on the bottom widget; then a full respawn
-  if (this->round_over_) {
-    if ((int32_t) (millis() - this->round_until_ms_) >= 0) {
-      this->round_over_ = false;
-      if (this->sink_ != nullptr)
-        this->sink_->clear_status_message();
-      this->reset_round_();
-    }
-    this->draw_(pixels);
-    return;
-  }
-
   // Corpse expiry sweep: dead bodies stay walls for SNAKE_CORPSE_MS, then
-  // free their cells — a corpse curling around the food pocket can no longer
-  // deadlock the round (the planner treats corpses as absolute walls, so a
-  // permanent corpse seal meant the survivors unwound forever)
+  // free their cells and the slot respawns a fresh snake (endless mode —
+  // no rounds, no winners; the population dips for the corpse window and
+  // recovers). The expiry is also the anti-deadlock guard: a corpse curling
+  // around a food pocket would seal it permanently (the planner treats
+  // corpses as absolute walls, so the survivors would unwind forever).
   const uint32_t now_ms = millis();
   for (SnakeUnit &s : this->units_) {
     if (!s.alive_ && !s.body_.empty() && s.corpse_until_ms_ != 0 &&
         (int32_t) (now_ms - s.corpse_until_ms_) >= 0) {
       ESP_LOGI(TAG, "serpentarium: snake %d corpse despawned", this->unit_index_(&s) + 1);
       this->despawn_corpse_(s);
+      this->respawn_unit_(s);
+      ESP_LOGI(TAG, "serpentarium: snake %d respawned (alive=%d)",
+               this->unit_index_(&s) + 1, this->alive_count_());
     }
   }
 
@@ -303,11 +298,12 @@ void SnakeLayer::update_serpentarium_(std::vector<Pixel> &pixels) {
     if (!s.alive_ || s.body_.empty())
       continue;  // corpse or inert (scratch allocation failed)
     this->step_unit_(s, SNAKE_SERP_STEP_CATCHUP_MAX);
-    if (this->alive_count_() <= 1) {
-      this->end_round_();
-      break;
-    }
   }
+
+  // Keep the food list at the target count (eaten items were replaced inside
+  // commit_step_; this catches a lowered/raised Serpentarium Food slider and
+  // the degenerate no-free-cell case)
+  this->top_up_foods_();
   this->draw_(pixels);
 }
 
@@ -380,8 +376,7 @@ bool SnakeLayer::step_once_(SnakeUnit &s) {
   const int w = this->panel_w_;
   uint16_t head = s.body_[0];
   uint16_t next;
-  Plan plan =
-      (this->food_ == SNAKE_NO_FOOD) ? Plan::None : this->plan_step_(s, head, this->food_, next);
+  Plan plan = this->foods_.empty() ? Plan::None : this->plan_step_(s, head, next);
   if (plan == Plan::None) {
     // No legal step: the head is sealed. Classify the death cause: another
     // snake or a corpse adjacent = "snake" (serpentarium), own body = "self",
@@ -441,10 +436,18 @@ void SnakeLayer::commit_step_(SnakeUnit &s, uint16_t next) {
   s.body_.insert(s.body_.begin(), next);
   set_bit(s.occ_.get(), (int) next, true);
   set_bit(this->occ_any_.get(), (int) next, true);
-  if (next == this->food_) {
+  if (this->is_food_(next)) {
+    // Eat: remove that item and let the next top-up (or the immediate one
+    // below) replace it, so the count stays at the target
+    for (size_t fi = 0; fi < this->foods_.size(); fi++) {
+      if (this->foods_[fi] == next) {
+        this->foods_.erase(this->foods_.begin() + fi);
+        break;
+      }
+    }
     s.score_++;
     s.growth_pending_ += this->growth_ - 1;
-    this->spawn_food_();
+    this->top_up_foods_();
   } else if (s.growth_pending_ > 0) {
     // Growth in progress: the tail stays — the body gains one segment per
     // step until the pending growth is used up
@@ -471,8 +474,9 @@ void SnakeLayer::die_(SnakeUnit &s, const char *reason) {
   if (this->serpentarium_) {
     // Instant elimination: the body stays dark red and remains a wall
     // (occupancy bits stay set in occ_any_) until it despawns after
-    // SNAKE_CORPSE_MS or the round ends. No hold, no overlay text — the
-    // battle continues without this snake.
+    // SNAKE_CORPSE_MS — the sweep then respawns a fresh snake in the slot
+    // (endless mode). No hold, no overlay text — the battle continues
+    // without this snake.
     s.alive_ = false;
     s.corpse_until_ms_ = millis() + SNAKE_CORPSE_MS;
     ESP_LOGI(TAG, "serpentarium: snake %d died (%s), score=%d, alive=%d",
@@ -487,28 +491,6 @@ void SnakeLayer::die_(SnakeUnit &s, const char *reason) {
   // Publish the death overlay text via the status message slot (the YAML
   // layer renders it on the bottom widget); cleared on respawn
   this->sink_->set_status_message("score %d, reason: %s", s.score_, reason);
-}
-
-void SnakeLayer::end_round_() {
-  this->round_over_ = true;
-  this->round_until_ms_ = millis() + SNAKE_ROUND_HOLD_MS;
-  int winner = -1;
-  for (size_t i = 0; i < this->units_.size(); i++) {
-    const SnakeUnit &s = this->units_[i];
-    if (s.alive_ && !s.body_.empty())
-      winner = (int) i;
-  }
-  for (SnakeUnit &s : this->units_)
-    s.gnaw_until_ms_ = 0;  // the freeze must not keep rendering strain waves
-  // Winner announcement on the status slot (the YAML layer renders it on the
-  // bottom widget); cleared on the round respawn
-  if (this->sink_ != nullptr) {
-    if (winner >= 0)
-      this->sink_->set_status_message("snake %d wins", winner + 1);
-    else
-      this->sink_->set_status_message("serpentarium: draw");
-  }
-  ESP_LOGI(TAG, "serpentarium round over: winner=%d", winner + 1);
 }
 
 void SnakeLayer::despawn_corpse_(SnakeUnit &s) {
@@ -534,8 +516,8 @@ void SnakeLayer::build_units_(size_t n) {
   const size_t total = (size_t) this->panel_w_ * (size_t) this->panel_h_;
   this->units_.clear();
   this->units_.resize(n);
-  // Packed cell positions must fit uint16_t and never collide with the
-  // SNAKE_NO_FOOD sentinel (same guard as the layer scratch in setup())
+  // Packed cell positions must fit uint16_t (same guard as the layer
+  // scratch in setup())
   if (total >= 0xFFFF)
     return;
   for (SnakeUnit &s : this->units_) {
@@ -545,107 +527,120 @@ void SnakeLayer::build_units_(size_t n) {
   }
 }
 
-void SnakeLayer::reset_round_() {
+void SnakeLayer::respawn_unit_(SnakeUnit &s) {
   const int w = this->panel_w_;
   const int total = w * this->panel_h_;
-  this->food_ = SNAKE_NO_FOOD;
-  this->round_over_ = false;
-  this->round_until_ms_ = 0;
+  s.score_ = 0;
+  s.growth_pending_ = 0;
+  s.gnaw_until_ms_ = 0;
+  s.gnaw_start_ms_ = 0;
+  s.dead_until_ms_ = 0;
+  s.corpse_until_ms_ = 0;
+  s.alive_ = true;
+  s.body_.clear();
+  if (s.occ_ == nullptr)
+    return;  // scratch allocation failed — this unit stays inert
+  std::memset(s.occ_.get(), 0, ((size_t) total + 7) / 8);
+  // Base hue: random mode picks a vivid pool entry no other unit currently
+  // wears (distinct hues by construction while the pool holds out; every
+  // respawn re-rolls) — falls back to a random entry when all 10 are taken.
+  // Single mode keeps the classic green start; the serpentarium spreads the
+  // snakes across the color wheel (by slot, so the palette stays stable
+  // across respawns)
+  if (this->random_) {
+    int free_idx[SNAKE_MAX_UNITS];
+    int n_free = 0;
+    for (int p = 0; p < (int) SNAKE_MAX_UNITS; p++) {
+      bool taken = false;
+      for (const SnakeUnit &u : this->units_) {
+        // Only units actually on the field wear their hue (an empty body is
+        // not drawn; corpses render dark red regardless of hue)
+        if (&u != &s && u.alive_ && !u.body_.empty() && u.hue_ == SNAKE_RANDOM_HUES[p])
+          taken = true;
+      }
+      if (!taken)
+        free_idx[n_free++] = p;
+    }
+    s.hue_ = (n_free > 0) ? SNAKE_RANDOM_HUES[free_idx[rand_int(0, n_free - 1)]]
+                          : SNAKE_RANDOM_HUES[rand_int(0, (int) SNAKE_MAX_UNITS - 1)];
+  } else {
+    s.hue_ = this->serpentarium_
+                 ? (float) this->unit_index_(&s) * 360.0f / (float) this->units_.size()
+                 : 120.0f;
+  }
+  // The body is empty at this point, so any cell goes — prefer a black one
+  // (a glyph under the freshly spawned head would look dirty) that no other
+  // unit or corpse occupies; before the first background snapshot every cell
+  // reads as black anyway
+  uint16_t head = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+  for (int t = 0; t < 1000; t++) {
+    uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+    if (!this->any_body_at_(idx) && !this->glyph_at_(idx)) {
+      head = idx;
+      break;
+    }
+  }
+  s.body_.push_back(head);
+  set_bit(s.occ_.get(), (int) head, true);
+  set_bit(this->occ_any_.get(), (int) head, true);
+  s.last_step_ms_ = millis();
+}
+
+void SnakeLayer::reset_round_() {
+  const int total = this->panel_w_ * this->panel_h_;
+  this->foods_.clear();
   if (this->occ_any_ == nullptr)
     return;
   std::memset(this->occ_any_.get(), 0, ((size_t) total + 7) / 8);
-
-  // Random color mode: work on a copy of the vivid hue pool, Fisher-Yates
-  // shuffled every round — each snake takes the next slot (distinct hues,
-  // two snakes never look alike); single mode takes pool[0], so every
-  // respawn re-rolls the color
-  float hue_pool[SNAKE_MAX_UNITS];
-  std::memcpy(hue_pool, SNAKE_RANDOM_HUES, sizeof(hue_pool));
-  if (this->random_) {
-    for (size_t i = SNAKE_MAX_UNITS; i > 1; i--) {
-      size_t j = (size_t) rand_int(0, (int) i - 1);
-      std::swap(hue_pool[i - 1], hue_pool[j]);
-    }
-  }
-
-  for (size_t i = 0; i < this->units_.size(); i++) {
-    SnakeUnit &s = this->units_[i];
-    s.score_ = 0;
-    s.growth_pending_ = 0;
-    s.gnaw_until_ms_ = 0;
-    s.gnaw_start_ms_ = 0;
-    s.dead_until_ms_ = 0;
-    s.corpse_until_ms_ = 0;
-    s.alive_ = true;
-    s.body_.clear();
-    if (s.occ_ == nullptr)
-      continue;  // scratch allocation failed — this unit stays inert
-    std::memset(s.occ_.get(), 0, ((size_t) total + 7) / 8);
-    // Base hue: random mode takes the next slot of the shuffled vivid pool;
-    // single mode keeps the classic green start; the serpentarium spreads
-    // the snakes across the color wheel so they are tellable apart
-    if (this->random_)
-      s.hue_ = hue_pool[i];
-    else
-      s.hue_ = this->serpentarium_ ? (float) i * 360.0f / (float) this->units_.size() : 120.0f;
-    // The body is empty at this point, so any cell goes — prefer a black one
-    // (a glyph under the freshly spawned head would look dirty) that no other
-    // unit occupies; before the first background snapshot every cell reads as
-    // black anyway
-    uint16_t head = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
-    for (int t = 0; t < 1000; t++) {
-      uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
-      if (!this->any_body_at_(idx) && !this->glyph_at_(idx)) {
-        head = idx;
-        break;
-      }
-    }
-    s.body_.push_back(head);
-    set_bit(s.occ_.get(), (int) head, true);
-    set_bit(this->occ_any_.get(), (int) head, true);
-    s.last_step_ms_ = millis();
-  }
-  this->spawn_food_();
+  for (SnakeUnit &s : this->units_)
+    this->respawn_unit_(s);
+  this->top_up_foods_();
 }
 
-void SnakeLayer::spawn_food_() {
+void SnakeLayer::top_up_foods_() {
   const int w = this->panel_w_;
+  // Target: the serpentarium slider, always 1 in single mode
+  const size_t target = this->serpentarium_ ? (size_t) this->food_count_ : 1;
   // Black cells only (bg word == 0): never on glyphs — inside letter cavities
-  // is fine (those cells are black). Never on a snake body — any snake's, all
-  // units share the one food. Fallback to any non-body cell when the bodies
-  // cover every black cell (degenerate); the AI can still gnaw its way to
-  // glyph-placed food
-  for (int i = 0; i < 1000; i++) {
-    uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
-    if (!this->any_body_at_(idx) && !this->glyph_at_(idx)) {
-      this->food_ = idx;
-      return;
+  // is fine (those cells are black). Never on a snake body — any snake's or a
+  // corpse's (occ_any_) — and never on another food. Fallback to any non-body
+  // cell when the bodies cover every black cell (degenerate); the AI can
+  // still gnaw its way to glyph-placed food. When nothing fits, the list
+  // stays short — a later tick (or the endless-mode respawns freeing cells)
+  // tops it up.
+  while (this->foods_.size() < target) {
+    uint16_t placed = 0xFFFF;
+    for (int i = 0; i < 1000 && placed == 0xFFFF; i++) {
+      uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+      if (!this->any_body_at_(idx) && !this->glyph_at_(idx) && !this->is_food_(idx))
+        placed = idx;
     }
-  }
-  for (int i = 0; i < 1000; i++) {
-    uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
-    if (!this->any_body_at_(idx)) {
-      this->food_ = idx;
-      return;
+    for (int i = 0; i < 1000 && placed == 0xFFFF; i++) {
+      uint16_t idx = (uint16_t) (rand_int(0, this->panel_h_ - 1) * w + rand_int(0, w - 1));
+      if (!this->any_body_at_(idx) && !this->is_food_(idx))
+        placed = idx;
     }
+    if (placed == 0xFFFF)
+      break;  // board full of bodies — the snakes die on their next steps
+    this->foods_.push_back(placed);
   }
-  this->food_ = SNAKE_NO_FOOD;  // board full of bodies — the snakes die on their next steps
 }
 
 void SnakeLayer::draw_(std::vector<Pixel> &pixels) {
   const int w = this->panel_w_;
-  // Food first — the body wins shared pixels. Not drawn during the
-  // single-mode death hold or the serpentarium round-over freeze (the game
-  // is over in both cases; the old death-hold branch returned before the
-  // food for the same reason). (The dead body is drawn below in dark red.)
-  const bool hold =
-      this->round_over_ ||
-      (!this->serpentarium_ && !this->units_.empty() && this->units_[0].dead_until_ms_ != 0);
-  if (!hold && this->food_ != SNAKE_NO_FOOD)
-    pixels.push_back({(int16_t) (this->food_ % w), (int16_t) (this->food_ / w), 255, 0, 0});
+  // Foods first — the body wins shared pixels. Not drawn during the
+  // single-mode death hold (the game is over for that snake; the old
+  // death-hold branch returned before the food for the same reason).
+  // (The dead body is drawn below in dark red.)
+  const bool hold = !this->serpentarium_ && !this->units_.empty() &&
+                    this->units_[0].dead_until_ms_ != 0;
+  if (!hold) {
+    for (uint16_t f : this->foods_)
+      pixels.push_back({(int16_t) (f % w), (int16_t) (f / w), 255, 0, 0});
+  }
   for (SnakeUnit &s : this->units_) {
     // Single mode: dark red while the death hold runs. Serpentarium: dark
-    // red forever (the corpse stays until the round ends).
+    // red while the corpse lingers (despawns after SNAKE_CORPSE_MS).
     const bool dead = this->serpentarium_ ? !s.alive_ : (s.dead_until_ms_ != 0);
     const size_t n = s.body_.size();
     for (size_t i = 0; i < n; i++) {
