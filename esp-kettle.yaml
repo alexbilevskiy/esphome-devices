@@ -253,11 +253,6 @@ binary_sensor:
     name: "kettle presence"
     id: presence
     icon: "mdi:kettle-alert"
-    lambda: |-
-      if (isnan(id(temp).state) || id(temp).state <= 15) {
-          return false;
-      }
-      return true;
     on_release:
       then:
         - logger.log:
@@ -393,6 +388,10 @@ sensor:
           - script.execute: boil_off
     on_raw_value:
       then:
+        # presence = kettle on base: NTC alive (raw, before filters) AND
+        # the sleeve electrode still wired to the base (gone with the kettle).
+        # temp<15 alone is ambiguous: start-of-fill node glitches hit 8-14 too.
+        - lambda: 'id(presence).publish_state(!(x < 15 && !id(water_presence).state));'
         - if:
             condition:
               - lambda: 'return isnan(x);'
@@ -450,6 +449,8 @@ interval:
   # during the read window. publish dedup is built into binary_sensor core.
   - interval: 1s
     then:
+      # freeze ADC polling: no sample must ever land inside the gate window
+      - component.suspend: adc_sensor
       # open: GPIO21 high-Z (node charges through 470k to 5V),
       # GPIO37 high-Z with internal pullup (node charges through 45k to 3.3V)
       - lambda: 'gpio_set_direction(GPIO_NUM_21, GPIO_MODE_INPUT); gpio_set_pull_mode(GPIO_NUM_37, GPIO_PULLUP_ONLY); gpio_set_direction(GPIO_NUM_37, GPIO_MODE_INPUT);'
@@ -458,6 +459,9 @@ interval:
       - lambda: 'id(water_presence).publish_state(!gpio_get_level(GPIO_NUM_21)); id(water_full).publish_state(!gpio_get_level(GPIO_NUM_37));'
       # ground both electrodes until the next read (level first, then direction)
       - lambda: 'gpio_set_level(GPIO_NUM_21, 0); gpio_set_direction(GPIO_NUM_21, GPIO_MODE_OUTPUT); gpio_set_level(GPIO_NUM_37, 0); gpio_set_pull_mode(GPIO_NUM_37, GPIO_FLOATING); gpio_set_direction(GPIO_NUM_37, GPIO_MODE_OUTPUT);'
+      # let the NTC node settle back after the gate closed, then resume ADC
+      - delay: 50ms
+      - component.resume: adc_sensor
 
 text_sensor:
   - platform: template
