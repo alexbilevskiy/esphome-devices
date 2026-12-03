@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #VERS=2025.5.2
-VERS=2026.8.2
+VERS=2026.11.0
 TTY_FLAG="-it"
 if [ "$1" = "--no-tty" ]; then
   TTY_FLAG=""
