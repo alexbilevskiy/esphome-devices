@@ -85,6 +85,7 @@ void WeatherStation::on_flush_finish(uint8_t *data, uint32_t stride_bytes, uint3
 }
 
 void WeatherStation::render_() {
+  const uint32_t tick_start_us = micros();
   uint32_t now = millis();
   if (this->sky_.pixels().empty() || (uint32_t) (now - this->last_sky_ms_) >= 1000) {
     this->last_sky_ms_ = now;
@@ -203,6 +204,9 @@ void WeatherStation::render_() {
 
   std::swap(this->prev_pixels_, this->pixels_);
   this->pixels_.clear();
+  // Tick cost EMA (see get_tick_us)
+  uint32_t tick_dt = micros() - tick_start_us;
+  this->tick_us_ema_ = (this->tick_us_ema_ * 9u + tick_dt) / 10u;
 }
 
 void WeatherStation::loop() {

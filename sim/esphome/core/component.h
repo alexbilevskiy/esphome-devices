@@ -10,4 +10,8 @@
 
 namespace esphome {
 uint32_t millis();
+// Virtual-clock twin of millis() (host sim: always millis()*1000 — the tick
+// µs EMA measured in the facade is meaningless on the host, it only needs to
+// compile and keep the EMA math exercised).
+uint32_t micros();
 }  // namespace esphome

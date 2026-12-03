@@ -593,8 +593,10 @@ interval:
             lv_label_set_text(id(custom_text_line2), "");
             lv_obj_remove_flag(id(fps_label), LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(id(fps_label),
-              str_sprintf("L:%u I:%u", (unsigned) id(lvgl_fps), (unsigned) i_fps).c_str());
-            ESP_LOGI("fps", "L:%u I:%u", (unsigned) id(lvgl_fps), (unsigned) i_fps);
+              str_sprintf("L:%u I:%u AI:%uus", (unsigned) id(lvgl_fps), (unsigned) i_fps,
+                          (unsigned) id(ws).get_tick_us()).c_str());
+            ESP_LOGI("fps", "L:%u I:%u AI:%uus", (unsigned) id(lvgl_fps), (unsigned) i_fps,
+                     (unsigned) id(ws).get_tick_us());
           } else {
             lv_obj_add_flag(id(fps_label), LV_OBJ_FLAG_HIDDEN);
             // Text priority: component status message (e.g. the snake death

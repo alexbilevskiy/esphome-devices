@@ -24,6 +24,12 @@ static constexpr size_t SNAKE_QUEUE_CAP = 2048;
 // this, it just stops terrain-pathing until holes/detours open a path).
 static constexpr size_t SNAKE_SEEDS_CAP = 1024;
 
+// Phase-1 target cache age (ws_snake_ai.cpp plan_step_): the nearest-food
+// choice is re-probed after this many steps even when the cached food is
+// still valid (a closer food may have spawned meanwhile). Between probes the
+// cached target is used as-is — the probe BFS used to run every step.
+static constexpr uint8_t SNAKE_TARGET_REPLAN_STEPS = 8;
+
 // Maximum snakes in the serpentarium (Serpentarium Snakes slider cap)
 static constexpr size_t SNAKE_MAX_UNITS = 10;
 
@@ -169,6 +175,14 @@ class SnakeLayer {
     // sweep respawns a fresh snake in the same slot.
     // 0 = no pending expiry (fresh unit or already despawned).
     uint32_t corpse_until_ms_{0};
+    // Phase-1 target cache (plan_step_): the food this snake currently heads
+    // for, and the step count since it was (re)chosen. 0xFFFF = no cache
+    // (choose on the next step). Re-chosen when the food is gone, every
+    // SNAKE_TARGET_REPLAN_STEPS steps, or when the tier flood ranks nothing
+    // toward it (immediate re-probe — prevents a false unwind while another
+    // food is reachable).
+    uint16_t target_food_{0xFFFF};
+    uint8_t target_age_{0};
   };
 
   // One step: the AI picks the next cell; a free cell is stepped onto
@@ -179,16 +193,18 @@ class SnakeLayer {
   // Step pacing for one unit (accumulate steps due, capped at `max_due` per
   // render tick) plus the gnaw-strain completion — the old inline update()
   // block, threaded per unit. May die (elimination in the serpentarium).
-  // Single mode passes 8 (speeds above 50 px/s need several steps per 20ms
-  // tick); the serpentarium passes 2 — five snakes each burning an 8-step
-  // catch-up burst per tick cratered the render loop (40 AI steps/tick
-  // equilibrium ≈ 5 fps), but a hard 1 step/snake/tick bound made every FPS
-  // drop scale the whole game down smoothly (one cell per tick regardless of
-  // elapsed time). Cap 2 holds real-time speed down to ~25 FPS while the
-  // worst case stays at 2n AI steps/tick (half the cratering 40), and since
-  // the cap ignores the accrued debt, slow ticks cannot rebuild the burst
-  // feedback loop.
-  void step_unit_(SnakeUnit &s, int max_due);
+  // Returns the number of AI steps executed this call (the serpentarium's
+  // per-tick budget accounting). Single mode passes 8 (speeds above 50 px/s
+  // need several steps per 20ms tick); the serpentarium passes a slice of
+  // the per-tick budget (snake_count_ + SNAKE_SERP_STEP_BUDGET_EXTRA) — five
+  // snakes each burning an 8-step catch-up burst per tick cratered the
+  // render loop (40 AI steps/tick equilibrium ≈ 5 fps), but a hard
+  // 1 step/snake/tick bound made every FPS drop scale the whole game down
+  // smoothly (one cell per tick regardless of elapsed time). Cap 2 holds
+  // real-time speed down to ~25 FPS while the worst case stays at 2n AI
+  // steps/tick (half the cratering 40), and since the cap ignores the
+  // accrued debt, slow ticks cannot rebuild the burst feedback loop.
+  int step_unit_(SnakeUnit &s, int max_due);
   // Strain completion: re-validate the stored step — the 1s strain is a
   // vulnerable window, another serpentarium snake may have occupied the
   // target cell or boxed the head in meanwhile. Dies ("snake") instead of
@@ -246,24 +262,35 @@ class SnakeLayer {
   // Phase 1 — the target: nearest_food_ picks the food NEAREST to the head,
   // any price (plain BFS where a glyph cell costs one step — the gnaw cost
   // does not influence which food is chosen; a food behind a minimal breach
-  // beats a farther free-reachable one). Fallback on failure (degenerate
-  // overflow / nothing reachable): all foods are seeded (multi-source).
+  // beats a farther free-reachable one). AMORTIZED: the choice is cached in
+  // the unit and re-probed only when it goes stale (gone / every
+  // SNAKE_TARGET_REPLAN_STEPS steps); a cache hit skips the BFS entirely.
   // Phase 2 — the path: Plan::Step holds a safe step toward that chosen
   // food, ranked by the lexicographic (gnawed cells, steps) path cost — the
   // minimal-breach walk (a free path to the chosen food always beats a
-  // gnawing one; the planner may propose gnaw steps along a minimal-breach
-  // path when the terrain blocks the way). The tail-safety gate rejects
-  // moves that would seal the head. Plan::Unwind: no path to the food at
-  // all (the snake coiled itself in, no terrain way through) — `next` holds
-  // a ring-unwinding move. Plan::None: no legal move at all — the caller
-  // dies.
+  // gnawing one). The tail-safety gate rejects moves that would seal the
+  // head (with a reachable-area cap — see step_safe_). When the probe proved
+  // no food reachable at all, the tier flood is skipped entirely (same
+  // reachability, proven) and the plan goes straight to the unwind.
+  // Plan::Unwind: no usable path to the food — `next` holds a
+  // ring-unwinding move; the unit latches into unwind mode (cheap steps
+  // until the exit probe finds a reachable food). Plan::None: no legal move
+  // at all — the caller dies.
   enum class Plan { Step, Unwind, None };
   Plan plan_step_(SnakeUnit &s, uint16_t head, uint16_t &next);
   // Phase-1 target choice: the nearest food by pure step distance (glyphs
-  // are passable at one step — see plan_step_). False = no food reachable or
-  // the search ring overflowed (the caller falls back to multi-source
-  // seeding). Clobbers visited_.
-  bool nearest_food_(uint16_t head, uint16_t &target);
+  // are passable at one step — see plan_step_). NoneReachable = the BFS
+  // exhausted the reachable region without a food (proof of unreachability —
+  // the tier flood would rank nothing); Overflow = the search ring filled
+  // (degenerate — the caller falls back to multi-source seeding). Clobbers
+  // visited_.
+  enum class NearestResult { Found, NoneReachable, Overflow };
+  NearestResult nearest_food_(uint16_t head, uint16_t &target);
+  // Death by seal (no legal step): classifies the cause by the head's
+  // neighbors — another snake or a corpse adjacent = "snake" (serpentarium),
+  // own body = "self", border-only = "wall" — then dies. Shared by the
+  // Plan::None branch and the latched-unwind dead end.
+  void die_sealed_(SnakeUnit &s, uint16_t head);
   // True when the background snapshot carries a glyph (terrain) word at the
   // cell: a gnawable wall for the AI, never a food/head spawn position.
   // Destroyed pixels (holes) and pre-snapshot panels read as free.
@@ -325,6 +352,9 @@ class SnakeLayer {
   // on their next steps; the endless mode self-heals on the corpse respawns.
   std::vector<uint16_t> foods_{};
   int food_count_{2};             // Serpentarium Food target (1-5)
+  // Food top-up backoff (SNAKE_FOOD_RETRY_MS): a failed placement sweep
+  // silences the retries until this millis() timestamp (0 = retry freely)
+  uint32_t foods_retry_ms_{0};
   uint16_t interval_ms_{20};      // step interval = 1000 / speed px/s
   int growth_{1};                 // segments gained per eaten food (1-20)
   int best_{0};

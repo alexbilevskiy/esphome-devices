@@ -42,6 +42,9 @@ static uint32_t g_virtual_ms = 0;
 uint32_t millis() {
   return g_virtual_ms;
 }
+uint32_t micros() {
+  return g_virtual_ms * 1000;
+}
 }  // namespace esphome
 
 using esphome::weather_station::Pixel;

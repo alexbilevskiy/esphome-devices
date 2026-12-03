@@ -144,6 +144,13 @@ class WeatherStation : public Component, public StatusSink {
   // Paced render tick rate (EMA), ~50 when running at the 20ms cadence.
   float get_render_fps() const { return this->render_fps_ema_; }
 
+  // Cost of one overlay render tick (AI + pixel passes), µs EMA. The tick is
+  // paced start-to-start every 20ms (the 1ms main loop polls the gate), so
+  // the work runs INSIDE the 20ms window: measured on hardware (2026-10),
+  // ~5000µs average does not drop the tick rate; sagging begins above
+  // ~10000µs.
+  uint32_t get_tick_us() const { return this->tick_us_ema_; }
+
   float get_setup_priority() const override { return setup_priority::AFTER_CONNECTION; }
 
  protected:
@@ -179,6 +186,8 @@ class WeatherStation : public Component, public StatusSink {
   uint32_t last_render_ms_{0};
   uint32_t last_sky_ms_{0};
   float render_fps_ema_{0.0f};
+  // Overlay tick cost (µs EMA), see get_tick_us()
+  uint32_t tick_us_ema_{0};
   // Status message slot (see set_status_message): the text the YAML layer
   // renders on the bottom widget instead of the Custom text input
   char status_message_[96]{""};

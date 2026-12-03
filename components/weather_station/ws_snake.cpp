@@ -42,6 +42,21 @@ static constexpr int SNAKE_STEP_CATCHUP_MAX = 8;
 // the catch-up burst feedback loop.
 static constexpr int SNAKE_SERP_STEP_CATCHUP_MAX = 2;
 
+// Serpentarium per-tick AI budget: total steps across ALL snakes per render
+// tick (snake_count_ + this). Bounds the slow-tick equilibrium at n+2 AI
+// steps instead of 2n — the per-snake catch-up cap alone still lets a slow
+// tick double the AI work, and a slower tick accrues more debt (a feedback
+// loop). The budget is distributed in the rotated order: every snake is
+// guaranteed one step, the +2 go to the most-debt snakes first. At a healthy
+// 50 FPS nobody needs more than 1 step/tick and the budget never binds.
+static constexpr int SNAKE_SERP_STEP_BUDGET_EXTRA = 2;
+
+// Food top-up backoff: when a placement sweep finds no free cell (long
+// snakes covering the black cells), retrying every render tick burned 2000
+// rand draws per missing item forever. After a failed sweep the top-up is
+// silenced for this long.
+static constexpr uint32_t SNAKE_FOOD_RETRY_MS = 1000;
+
 // Ram (gnaw strain): before stepping onto a glyph the snake stands still for
 // this long, then the pixel is destroyed and the stored step commits. Fixed
 // duration — the strain is a spectacle, not a pace change, so it does not
@@ -288,16 +303,24 @@ void SnakeLayer::update_serpentarium_(std::vector<Pixel> &pixels) {
     }
   }
 
-  // Step budget of SNAKE_SERP_STEP_CATCHUP_MAX per unit per tick (debt-based
-  // catch-up, see step_unit_); the processing order rotates every render
-  // tick so no snake systematically wins food races
+  // Per-tick AI budget: snake_count_ + SNAKE_SERP_STEP_BUDGET_EXTRA steps
+  // across ALL snakes, spent in the rotated order (every snake is guaranteed
+  // one step; the extras go to the most-debt ones first). Bounds the
+  // slow-tick equilibrium: the per-snake catch-up cap alone let a slow tick
+  // double the AI work (debt → 2 steps each → slower tick → more debt).
   const size_t n = this->units_.size();
+  int budget = (int) n + SNAKE_SERP_STEP_BUDGET_EXTRA;
   const size_t start = this->rotate_++ % n;
   for (size_t k = 0; k < n; k++) {
     SnakeUnit &s = this->units_[(start + k) % n];
     if (!s.alive_ || s.body_.empty())
       continue;  // corpse or inert (scratch allocation failed)
-    this->step_unit_(s, SNAKE_SERP_STEP_CATCHUP_MAX);
+    int due_cap = SNAKE_SERP_STEP_CATCHUP_MAX;
+    if (due_cap > budget)
+      due_cap = budget;
+    if (due_cap <= 0)
+      break;  // budget spent — the debt carries the rest to the next tick
+    budget -= this->step_unit_(s, due_cap);
   }
 
   // Keep the food list at the target count (eaten items were replaced inside
@@ -307,7 +330,7 @@ void SnakeLayer::update_serpentarium_(std::vector<Pixel> &pixels) {
   this->draw_(pixels);
 }
 
-void SnakeLayer::step_unit_(SnakeUnit &s, int max_due) {
+int SnakeLayer::step_unit_(SnakeUnit &s, int max_due) {
   // Ram (gnaw strain): the snake stands in front of the glyph it is about to
   // breach — no stepping while the timer runs (the waves are drawn in
   // draw_()). When the timer expires the stored step commits in this tick:
@@ -317,21 +340,21 @@ void SnakeLayer::step_unit_(SnakeUnit &s, int max_due) {
   // destroying). Pacing restarts fresh, so the pause never spawns a
   // catch-up burst.
   if (s.gnaw_until_ms_ != 0) {
-    if ((int32_t) (millis() - s.gnaw_until_ms_) >= 0)
+    if ((int32_t) (millis() - s.gnaw_until_ms_) >= 0) {
       this->finish_gnaw_(s);
-    return;
+      return 1;  // the strain completion commits one step
+    }
+    return 0;
   }
   // Step pacing: accumulate steps due (interval can be shorter than the
   // 20ms render tick), capped at `max_due` so a pause never spawns a
   // catch-up burst. The cap is also the render-loop's survival bound: when
   // ticks run slow, the accrued debt would otherwise pin every snake at the
   // cap and keep the tick slow forever (5 snakes × 8 burst steps cratered
-  // the device to ~5 fps). The serpentarium passes 2: the AI work per tick
-  // is bounded at two steps per snake (20 at 10 snakes — half the cratering
-  // 40) while the debt-based catch-up still holds real-time speed at
-  // moderate FPS drops; at severe drops the game slows down gracefully
-  // instead (effective speed saturates at 2× the tick rate). A ram
-  // strain started mid-series stops the rest of the series.
+  // the device to ~5 fps). The serpentarium slices a per-tick budget
+  // (snake_count_ + 2) across the units instead of a flat per-snake cap —
+  // see update_serpentarium_. A ram strain started mid-series stops the
+  // rest of the series.
   uint32_t now = millis();
   uint32_t interval = this->interval_ms_;
   if (interval < 1)
@@ -340,14 +363,17 @@ void SnakeLayer::step_unit_(SnakeUnit &s, int max_due) {
   if (due > max_due)
     due = max_due;
   bool died = false;
+  int taken = 0;
   for (int k = 0; k < due && !died && s.gnaw_until_ms_ == 0; k++) {
     s.last_step_ms_ += interval;
     died = !this->step_once_(s);
+    taken++;
   }
   if (died) {
     // Fresh snake gets a full interval before its first step
     s.last_step_ms_ = now;
   }
+  return taken;
 }
 
 void SnakeLayer::finish_gnaw_(SnakeUnit &s) {
@@ -373,31 +399,11 @@ void SnakeLayer::finish_gnaw_(SnakeUnit &s) {
 // the ram strain instead. Returns false if the snake died (already handled
 // by die_).
 bool SnakeLayer::step_once_(SnakeUnit &s) {
-  const int w = this->panel_w_;
   uint16_t head = s.body_[0];
   uint16_t next;
   Plan plan = this->foods_.empty() ? Plan::None : this->plan_step_(s, head, next);
   if (plan == Plan::None) {
-    // No legal step: the head is sealed. Classify the death cause: another
-    // snake or a corpse adjacent = "snake" (serpentarium), own body = "self",
-    // border-only = "wall".
-    bool self = false, other = false;
-    static const int8_t DX[4] = {1, -1, 0, 0};
-    static const int8_t DY[4] = {0, 0, 1, -1};
-    int hx = head % w;
-    int hy = head / w;
-    for (int i = 0; i < 4; i++) {
-      int nx = hx + DX[i];
-      int ny = hy + DY[i];
-      if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
-        continue;
-      uint16_t nb = (uint16_t) (ny * w + nx);
-      if (this->own_body_at_(s, nb))
-        self = true;
-      else if (this->any_body_at_(nb))
-        other = true;
-    }
-    this->die_(s, other ? "snake" : (self ? "self" : "wall"));
+    this->die_sealed_(s, head);
     return false;
   }
 
@@ -418,6 +424,30 @@ bool SnakeLayer::step_once_(SnakeUnit &s) {
 
   this->commit_step_(s, next);
   return true;
+}
+
+// No legal step anywhere: classify the death cause by the head's neighbors —
+// another snake or a corpse adjacent = "snake" (serpentarium), own body =
+// "self", border-only = "wall" — then die.
+void SnakeLayer::die_sealed_(SnakeUnit &s, uint16_t head) {
+  bool self = false, other = false;
+  static const int8_t DX[4] = {1, -1, 0, 0};
+  static const int8_t DY[4] = {0, 0, 1, -1};
+  const int w = this->panel_w_;
+  int hx = head % w;
+  int hy = head / w;
+  for (int i = 0; i < 4; i++) {
+    int nx = hx + DX[i];
+    int ny = hy + DY[i];
+    if (nx < 0 || nx >= w || ny < 0 || ny >= this->panel_h_)
+      continue;
+    uint16_t nb = (uint16_t) (ny * w + nx);
+    if (this->own_body_at_(s, nb))
+      self = true;
+    else if (this->any_body_at_(nb))
+      other = true;
+  }
+  this->die_(s, other ? "snake" : (self ? "self" : "wall"));
 }
 
 // Execute the already-chosen step into `next`: stepping onto terrain
@@ -536,6 +566,8 @@ void SnakeLayer::respawn_unit_(SnakeUnit &s) {
   s.gnaw_start_ms_ = 0;
   s.dead_until_ms_ = 0;
   s.corpse_until_ms_ = 0;
+  s.target_food_ = 0xFFFF;
+  s.target_age_ = 0;
   s.alive_ = true;
   s.body_.clear();
   if (s.occ_ == nullptr)
@@ -601,13 +633,22 @@ void SnakeLayer::top_up_foods_() {
   const int w = this->panel_w_;
   // Target: the serpentarium slider, always 1 in single mode
   const size_t target = this->serpentarium_ ? (size_t) this->food_count_ : 1;
+  if (this->foods_.size() >= target) {
+    this->foods_retry_ms_ = 0;
+    return;
+  }
+  // Backoff: when a full sweep finds no placeable cell (long snakes covering
+  // the black cells), a fresh 2000-draw sweep every render tick burned CPU
+  // forever — silence the retries for SNAKE_FOOD_RETRY_MS instead.
+  uint32_t now = millis();
+  if (this->foods_retry_ms_ != 0 && (int32_t) (now - this->foods_retry_ms_) < 0)
+    return;
   // Black cells only (bg word == 0): never on glyphs — inside letter cavities
   // is fine (those cells are black). Never on a snake body — any snake's or a
   // corpse's (occ_any_) — and never on another food. Fallback to any non-body
   // cell when the bodies cover every black cell (degenerate); the AI can
   // still gnaw its way to glyph-placed food. When nothing fits, the list
-  // stays short — a later tick (or the endless-mode respawns freeing cells)
-  // tops it up.
+  // stays short and the sweep is retried after the backoff.
   while (this->foods_.size() < target) {
     uint16_t placed = 0xFFFF;
     for (int i = 0; i < 1000 && placed == 0xFFFF; i++) {
@@ -620,8 +661,11 @@ void SnakeLayer::top_up_foods_() {
       if (!this->any_body_at_(idx) && !this->is_food_(idx))
         placed = idx;
     }
-    if (placed == 0xFFFF)
-      break;  // board full of bodies — the snakes die on their next steps
+    if (placed == 0xFFFF) {
+      this->foods_retry_ms_ = now + SNAKE_FOOD_RETRY_MS;  // board full of bodies
+      break;
+    }
+    this->foods_retry_ms_ = 0;
     this->foods_.push_back(placed);
   }
 }
