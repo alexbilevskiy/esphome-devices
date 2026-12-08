@@ -1,5 +1,6 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
+from esphome.components.esp32 import include_builtin_idf_component
 from esphome.const import CONF_ID
 
 CONF_SCREENSHOT_PORT = "screenshot_port"
@@ -21,6 +22,10 @@ CONFIG_SCHEMA = cv.Schema(
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
+    # ESP-IDF builtin components are excluded from builds by default in
+    # 2026.x; ws_screenshot.cpp includes esp_http_server.h, so re-include it
+    # (same as web_server_idf / esp32_camera_web_server)
+    include_builtin_idf_component("esp_http_server")
     cg.add(var.set_panel_size(config["panel_width"], config["panel_height"]))
     if (port := config.get(CONF_SCREENSHOT_PORT)) is not None:
         cg.add(var.set_screenshot_port(port))

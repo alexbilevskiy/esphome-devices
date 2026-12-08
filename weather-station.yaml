@@ -89,6 +89,18 @@ globals:
   - id: api_connected_global
     type: bool
     initial_value: 'false'
+  # Screensaver suppression during precipitation: while ws.precip_visible()
+  # the Screensaver Mode select honestly goes to "none" (full mode teardown)
+  # and the user's choice is parked here. Both persisted, so a reboot
+  # mid-rain still restores the choice when the precipitation ends.
+  - id: screensaver_saved
+    type: std::string
+    initial_value: '""'
+    restore_value: true
+  - id: screensaver_saved_valid
+    type: bool
+    initial_value: 'false'
+    restore_value: true
   - id: curve_lux
     type: float[5]
     initial_value: '{1.0f, 25.0f, 40.0f, 100.0f, 200.0f}'
@@ -682,6 +694,27 @@ interval:
             id(ws).add_exclusion_rect(a.x1, a.y1, a.x2, a.y2);
           }
           id(ws).commit_exclusion_rects();
+      # Precipitation suppresses the screensaver: switch the select to "none"
+      # (the component tears the mode down through the normal path) and park
+      # the user's choice; restore it once the panel is precipitation-free
+      # again (drying water counts, so the switch-back waits for the puddles).
+      # "none" itself is never parked; a manual change during rain becomes
+      # the new parked choice.
+      - lambda: |-
+          if (id(ws).precip_visible()) {
+            if (id(screensaver_mode).current_option() != "none") {
+              id(screensaver_saved) = id(screensaver_mode).current_option();
+              id(screensaver_saved_valid) = true;
+              auto call = id(screensaver_mode).make_call();
+              call.set_option("none");
+              call.perform();
+            }
+          } else if (id(screensaver_saved_valid)) {
+            id(screensaver_saved_valid) = false;
+            auto call = id(screensaver_mode).make_call();
+            call.set_option(id(screensaver_saved));
+            call.perform();
+          }
   - interval: 5s
     then:
       - lvgl.widget.refresh: weather_icon

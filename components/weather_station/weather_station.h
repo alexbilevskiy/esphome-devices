@@ -60,6 +60,12 @@ class WeatherStation : public Component, public StatusSink {
   void set_precip_strength(float v) { this->precip_.set_precip_strength(v); }
   void set_wind_speed_real(int v) { this->precip_.set_wind_speed_real(v); }
 
+  // True while precipitation is on screen (airborne drops or visible drying
+  // water). The YAML layer reads it once per second to suppress the
+  // screensaver: the Screensaver Mode select goes to "none" for the duration
+  // (the user's choice is remembered and restored when this clears)
+  bool precip_visible() const { return this->precip_.visible(); }
+
   // Rain accumulation: rain drops land on glyphs, pool on top and drip off
   // the edges (water CA instead of flying over the UI). Off = pass-through.
   void set_rain_accumulation(bool v) { this->precip_.set_rain_accumulation(v); }

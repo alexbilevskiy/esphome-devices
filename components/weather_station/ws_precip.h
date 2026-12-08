@@ -41,8 +41,17 @@ class PrecipLayer {
   // One water CA tick (20ms): rules + draw the deposited water into `pixels`
   void update_water(float wind_ratio, std::vector<Pixel> &pixels);
 
+  // True while precipitation is on screen: airborne drops are active, or
+  // deposited water is still visible (drying after the rain stopped — the
+  // drying window doubles as hysteresis). The YAML layer uses it to suppress
+  // the screensaver while set.
+  bool visible() const;
+
  protected:
   void get_color_for_precip_(const char *type, uint8_t &r, uint8_t &g, uint8_t &b);
+  // Resolve the effective precipitation type/strength: the simulation
+  // overrides (template select/number) take precedence over real weather data
+  void effective_(int &type, float &strength) const;
   // Deposit water into the CA at (x, y). Water only ever sits in air cells
   // (bg_ word == 0), so if the target is inside a glyph (a drop drifted into
   // its side) climb up to the first free cell above it.

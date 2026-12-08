@@ -75,20 +75,25 @@ void PrecipLayer::get_color_for_precip_(const char *type, uint8_t &r, uint8_t &g
   }
 }
 
-void PrecipLayer::update(std::vector<Pixel> &pixels) {
-  int prec_type = this->prec_type_;
-  float prec_strength = this->prec_strength_;
-
+void PrecipLayer::effective_(int &type, float &strength) const {
+  type = this->prec_type_;
+  strength = this->prec_strength_;
   if (!this->simulate_precip_.empty()) {
     if (this->simulate_precip_ == "rain") {
-      prec_type = 1;
+      type = 1;
     } else if (this->simulate_precip_ == "wet_snow") {
-      prec_type = 2;
+      type = 2;
     } else if (this->simulate_precip_ == "snow") {
-      prec_type = 3;
+      type = 3;
     }
-    prec_strength = this->simulate_precip_strength_;
+    strength = this->simulate_precip_strength_;
   }
+}
+
+void PrecipLayer::update(std::vector<Pixel> &pixels) {
+  int prec_type;
+  float prec_strength;
+  this->effective_(prec_type, prec_strength);
 
   if (prec_type == 0 || prec_strength <= 0) {
     this->particles_.clear();
@@ -365,6 +370,25 @@ void PrecipLayer::update_water(float wind_ratio, std::vector<Pixel> &pixels) {
       pixels.push_back({(int16_t) x, (int16_t) y, 0, g, b});
     }
   }
+}
+
+bool PrecipLayer::visible() const {
+  int type;
+  float strength;
+  this->effective_(type, strength);
+  if (type != 0 && strength > 0)
+    return true;
+  // No airborne precipitation: still visible while deposited water is on
+  // screen (puddles drying after the rain stopped are precipitation too —
+  // and the drying window doubles as hysteresis for screensaver suppression)
+  if (this->water_ == nullptr || !this->rain_accumulation_)
+    return false;
+  const size_t total = (size_t) this->panel_w_ * (size_t) this->panel_h_;
+  for (size_t i = 0; i < total; i++) {
+    if (this->water_[i] >= WATER_DRAW_MIN)
+      return true;
+  }
+  return false;
 }
 
 }  // namespace esphome::weather_station
